@@ -1,0 +1,65 @@
+namespace snapgrid
+
+@derive(std.Json)
+priv struct KeysFile {
+    deepseek: Option<str> = .None
+    openai: Option<str> = .None
+    claude: Option<str> = .None
+    gemini: Option<str> = .None
+    openrouter: Option<str> = .None
+}
+
+priv fn env_name(provider: str) -> Option<str> {
+    match provider {
+        "deepseek" => .Some("DEEPSEEK_API_KEY"),
+        "openai" => .Some("OPENAI_API_KEY"),
+        "claude" => .Some("ANTHROPIC_API_KEY"),
+        "gemini" => .Some("GEMINI_API_KEY"),
+        "openrouter" => .Some("OPENROUTER_API_KEY"),
+        _ => .None,
+    }
+}
+
+priv fn clean(raw: str) -> Option<str> {
+    let t = raw.trim()
+    if t.is_empty() { .None } else { .Some(t) }
+}
+
+pub fn resolve_api_key(provider: str) -> Option<str> needs { std.sys.Env, std.sys.Fs } {
+    let name = env_name(provider)
+    if name is .Some(n) {
+        if std.sys.Env.var(n) is .Some(v) {
+            let k = clean(v)
+            if k is .Some(_) { return k }
+        }
+    }
+    let home = match std.sys.Env.var("HOME") {
+        .Some(h) => h,
+        .None => return .None,
+    }
+    let path = "${home}/.config/SnapGrid/keys.json"
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let text = try { std.sys.Fs.read_text(path)? } catch { _ => return .None }
+    let kf = try { std.json.decode<KeysFile>(text)? } catch { _ => return .None }
+    let raw: Option<str> = match provider {
+        "deepseek" => kf.deepseek,
+        "openai" => kf.openai,
+        "claude" => kf.claude,
+        "gemini" => kf.gemini,
+        "openrouter" => kf.openrouter,
+        _ => .None,
+    }
+    match raw {
+        .Some(v) => clean(v),
+        .None => .None,
+    }
+}
+
+pub fn redact(s: str) -> str {
+    if s.is_empty() { return "(unset)" }
+    let n = s.len()
+    if n > 8 {
+        return "${s[0..4]}…${s[n - 4..n]}"
+    }
+    "***"
+}

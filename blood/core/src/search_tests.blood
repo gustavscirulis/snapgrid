@@ -1,0 +1,207 @@
+namespace snapgrid
+
+priv fn mk_item(id: str, created_at: str, title: str) -> Meta {
+    Meta { id: id.clone(), createdAt: created_at.clone(), title: title.clone() }
+}
+
+priv fn opts_default() -> SearchOptions { SearchOptions {} }
+
+test "and vs or" {
+    let items: Vec<Meta> = []
+    items.push(mk_item("a1", "2025-01-03", "Dark mode toggles"))
+    items.push(mk_item("b1", "2025-01-02", "Dark theme"))
+    items.push(mk_item("c1", "2025-01-01", "Mode selection"))
+    let and_hits = search(items, "dark mode", opts_default())
+    assert and_hits.len() == 1
+    assert and_hits[0].index == 0
+    assert and_hits[0].score == 40.0
+    let or_opts = SearchOptions { or_mode: true }
+    let or_hits = search(items, "dark mode", or_opts)
+    assert or_hits.len() == 3
+    assert or_hits[0].index == 0
+    assert or_hits[0].score == 40.0
+    assert or_hits[1].index == 1
+    assert or_hits[2].index == 2
+}
+
+test "title outweighs summary" {
+    let items: Vec<Meta> = []
+    items.push(Meta { id: "s1", createdAt: "2025-01-01", title: "", imageSummary: "alpha" })
+    items.push(Meta { id: "t1", createdAt: "2025-01-01", title: "alpha" })
+    let hits = search(items, "alpha", opts_default())
+    assert hits.len() == 2
+    assert hits[0].index == 1
+    assert hits[0].score == 10.0
+    assert hits[1].index == 0
+    assert hits[1].score == 3.0
+}
+
+test "phrase bonus" {
+    let items: Vec<Meta> = []
+    items.push(Meta { id: "split", createdAt: "2025-01-02", title: "dark", imageSummary: "mode" })
+    items.push(Meta { id: "phrase", createdAt: "2025-01-01", title: "dark mode" })
+    let hits = search(items, "dark mode", opts_default())
+    assert hits.len() == 2
+    assert hits[0].index == 1
+    assert hits[0].score == 40.0
+    assert hits[1].index == 0
+    assert hits[1].score == 13.0
+}
+
+test "tie break createdAt desc then id desc" {
+    let items: Vec<Meta> = []
+    items.push(mk_item("z", "2025-01-01", "beta"))
+    items.push(mk_item("a", "2025-01-02", "beta"))
+    items.push(mk_item("b", "2025-01-02", "beta"))
+    let hits = search(items, "beta", opts_default())
+    assert hits.len() == 3
+    assert items[hits[0].index].id == "b"
+    assert items[hits[1].index].id == "a"
+    assert items[hits[2].index].id == "z"
+}
+
+test "tag filter opts and tag operator case-insensitive exact" {
+    let items: Vec<Meta> = []
+    let p1: Vec<Pattern> = []
+    p1.push(Pattern { name: "Dark-Mode", confidence: 0.5 })
+    items.push(Meta { id: "i1", createdAt: "2025-01-02", title: "screenshot", patterns: p1 })
+    let p2: Vec<Pattern> = []
+    p2.push(Pattern { name: "dark-mode", confidence: 0.2 })
+    items.push(Meta { id: "i2", createdAt: "2025-01-01", title: "screenshot", patterns: p2 })
+    let t1 = search(items, "screenshot", SearchOptions { tag: .Some("dark-mode") })
+    assert t1.len() == 2
+    let t2 = search(items, "screenshot", SearchOptions { tag: .Some("dark") })
+    assert t2.len() == 0
+    let t3 = search(items, "screenshot tag:dark-mode", SearchOptions { tag: .Some("DARK-MODE") })
+    assert t3.len() == 2
+    let t4 = search(items, "screenshot tag:other", opts_default())
+    assert t4.len() == 0
+}
+
+test "minus word excludes any field" {
+    let items: Vec<Meta> = []
+    items.push(Meta { id: "i1", createdAt: "2025-01-02", title: "garden", imageContext: "has SECRET text" })
+    items.push(Meta { id: "i2", createdAt: "2025-01-01", title: "garden", imageContext: "clean" })
+    let hits = search(items, "garden -secret", opts_default())
+    assert hits.len() == 1
+    assert hits[0].index == 1
+    let none = search(items, "garden -clean", opts_default())
+    assert none.len() == 1
+    assert none[0].index == 0
+}
+
+test "type operator" {
+    let items: Vec<Meta> = []
+    items.push(Meta { r#type: "image", id: "img_1", createdAt: "2025-01-02", title: "clip" })
+    items.push(Meta { r#type: "video", id: "vid_1", createdAt: "2025-01-01", title: "clip" })
+    let videos = search(items, "clip type:video", opts_default())
+    assert videos.len() == 1
+    assert videos[0].index == 1
+    let images = search(items, "clip type:image", opts_default())
+    assert images.len() == 1
+    assert images[0].index == 0
+}
+
+test "empty query returns first limit in input order score zero" {
+    let items: Vec<Meta> = []
+    items.push(mk_item("c", "2025-01-03", "first"))
+    items.push(mk_item("a", "2025-01-02", "second"))
+    items.push(mk_item("b", "2025-01-01", "third"))
+    let hits = search(items, "   ", SearchOptions { limit: 2 })
+    assert hits.len() == 2
+    assert hits[0].index == 0
+    assert hits[1].index == 1
+    assert hits[0].score == 0.0
+    assert hits[1].score == 0.0
+}
+
+test "limit default twenty and cap one hundred" {
+    let items: Vec<Meta> = []
+    for i in 0..105 {
+        items.push(mk_item("i$i", "2025-01-01", "same"))
+    }
+    let dflt = search(items, "same", opts_default())
+    assert dflt.len() == 20
+    let capped = search(items, "same", SearchOptions { limit: 500 })
+    assert capped.len() == 100
+    let empty_capped = search(items, "", SearchOptions { limit: 500 })
+    assert empty_capped.len() == 100
+}
+
+test "ocr text weight and exact pattern confidence bonus" {
+    let items: Vec<Meta> = []
+    items.push(Meta { id: "o1", createdAt: "2025-01-02", title: "abc", ocrText: .Some("OCRword") })
+    items.push(Meta { id: "s1", createdAt: "2025-01-01", title: "abc", imageSummary: "ocrword" })
+    let hits = search(items, "ocrword", opts_default())
+    assert hits.len() == 2
+    assert hits[0].index == 0
+    assert hits[0].score == 4.0
+    assert hits[1].index == 1
+    assert hits[1].score == 3.0
+
+    let p: Vec<Pattern> = []
+    p.push(Pattern { name: "alpha", confidence: 1.0 })
+    let pats: Vec<Meta> = []
+    pats.push(Meta { id: "p1", createdAt: "2025-01-01", title: "x", patterns: p })
+    let ph = search(pats, "alpha", opts_default())
+    assert ph.len() == 1
+    assert ph[0].score == 16.0
+}
+
+test "list_by_tag and count_by_tag" {
+    let items: Vec<Meta> = []
+    let p1: Vec<Pattern> = []
+    p1.push(Pattern { name: "Dark-Mode", confidence: 0.5 })
+    items.push(Meta { id: "i1", createdAt: "2025-01-03", title: "one", patterns: p1 })
+    let p2: Vec<Pattern> = []
+    p2.push(Pattern { name: "dark-mode", confidence: 0.4 })
+    items.push(Meta { id: "i2", createdAt: "2025-01-02", title: "two", patterns: p2 })
+    let p3: Vec<Pattern> = []
+    p3.push(Pattern { name: "other", confidence: 0.1 })
+    items.push(Meta { id: "i3", createdAt: "2025-01-01", title: "three", patterns: p3 })
+    assert count_by_tag(items, .Some("DARK-MODE")) == 2
+    assert count_by_tag(items, .None) == 3
+    let all = list_by_tag(items, .Some("dark-mode"), 0, 10)
+    assert all.len() == 2
+    assert all[0].index == 0
+    assert all[1].index == 1
+    assert all[0].score == 0.0
+    let page = list_by_tag(items, .Some("dark-mode"), 1, 1)
+    assert page.len() == 1
+    assert page[0].index == 1
+    let none = list_by_tag(items, .Some("missing"), 0, 10)
+    assert none.len() == 0
+}
+
+priv fn space_meta(id: str, space: Option<str>) -> Meta {
+    Meta { id: id.clone(), title: "Alpha Screenshot".clone(), spaceId: space.clone(), createdAt: "2026-01-01T00:00:00.000Z".clone() }
+}
+
+test "space filter narrows search and list" {
+    let items = [space_meta("a1", .Some("sp1")), space_meta("a2", .Some("sp2")), space_meta("a3", .None)]
+    let hits = search(items, "alpha", SearchOptions { limit: 10, space: .Some("sp1") })
+    assert hits.len() == 1
+    assert items[hits[0].index].id == "a1"
+    let none_hits = search(items, "alpha", SearchOptions { limit: 10, space: .Some("none") })
+    assert none_hits.len() == 1
+    assert items[none_hits[0].index].id == "a3"
+    let op_hits = search(items, "alpha space:sp2", SearchOptions { limit: 10 })
+    assert op_hits.len() == 1
+    assert items[op_hits[0].index].id == "a2"
+    let all = search(items, "alpha", SearchOptions { limit: 10 })
+    assert all.len() == 3
+}
+
+test "list_filtered combines tag and space with paging" {
+    let items = [
+        space_meta("b1", .Some("sp1")),
+        space_meta("b2", .Some("sp1")),
+        space_meta("b3", .Some("sp2")),
+    ]
+    let page = list_filtered(items, .None, .Some("sp1"), 1, 1)
+    assert page.len() == 1
+    assert items[page[0].index].id == "b2"
+    assert count_filtered(items, .None, .Some("sp1")) == 2
+    assert count_filtered(items, .None, .Some("none")) == 0
+    assert count_filtered(items, .None, .None) == 3
+}

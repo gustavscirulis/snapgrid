@@ -1,0 +1,192 @@
+namespace snapgrid.gui
+
+/// Messages of the SnapGrid browser. Text from the search field arrives as
+/// `.Query(text)`; `on` applies it through `State.set_query`.
+pub enum UiMsg {
+    Query(str)
+    Submit
+    ToggleOr
+    Next
+    Prev
+    Select(u64)
+    OpenDetail
+    CloseDetail
+    ToggleTag(u64)
+    ClearTag
+    FocusSearch
+    Escape
+}
+
+pub const THUMB_W: u64 = 160u64
+pub const THUMB_H: u64 = 120u64
+pub const GRID_COLS: u64 = 5u64
+pub const VISIBLE_ROWS: u64 = 5u64
+pub const GRID_TOP_FIXED: f32 = 0.0
+
+/// What the window shows: the pure `State` plus the uploaded thumbnail
+/// cache keyed by item id and the host window handle used for uploads.
+pub struct App {
+    st: State
+    handle: u64 = 0u64
+    images: Map<str, ui.ImageId>
+}
+
+/// First filtered row that is visible for a selection at `selected`.
+pub fn top_row_for(selected: u64) -> u64 {
+    let sel_row = selected / GRID_COLS
+    if sel_row >= VISIBLE_ROWS { sel_row - VISIBLE_ROWS + 1u64 } else { 0u64 }
+}
+
+/// Draws the top bar, tag chips, virtualized thumbnail grid and detail pane.
+pub fn draw(s: App, mut v: ui.View<UiMsg>) {
+    let t = ui.Theme.dark()
+    let root_st = v.style(ui.Style {
+        bg: .Some(t.bg)
+        color: .Some(t.text)
+        pad: ui.Insets.all(10.0)
+    })
+    let panel_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        pad: ui.Insets.all(10.0)
+        radius: 8.0
+    })
+    let field_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        color: .Some(t.text)
+        pad: ui.Insets.xy(8.0, 6.0)
+        radius: 6.0
+    })
+    let chip_st = v.style(ui.Style {
+        bg: .Some(t.border)
+        pad: ui.Insets.xy(6.0, 3.0)
+        radius: 4.0
+    })
+    let ph_st = v.style(ui.Style { bg: .Some(t.border), radius: 4.0 })
+    let sel_st = v.style(ui.Style {
+        bg: .Some(t.border)
+        pad: ui.Insets.all(4.0)
+        radius: 6.0
+    })
+    let tile_st = v.style(ui.Style {
+        bg: .Some(t.surface)
+        pad: ui.Insets.all(4.0)
+        radius: 6.0
+    })
+
+    v.col("root", ui.Box { h: .Fill, gap: 8.0, style: root_st }, |mut v| {
+        v.key(ui.KeyIn.Char { ch: 106u32 }, ui.Mods {}, UiMsg.Next)
+        v.key(ui.KeyIn.Char { ch: 107u32 }, ui.Mods {}, UiMsg.Prev)
+        v.key(ui.KeyIn.Down, ui.Mods {}, UiMsg.Next)
+        v.key(ui.KeyIn.Up, ui.Mods {}, UiMsg.Prev)
+        v.key(ui.KeyIn.Right, ui.Mods {}, UiMsg.Next)
+        v.key(ui.KeyIn.Left, ui.Mods {}, UiMsg.Prev)
+        v.key(ui.KeyIn.Char { ch: 47u32 }, ui.Mods {}, UiMsg.FocusSearch)
+        v.key(ui.KeyIn.Enter, ui.Mods {}, UiMsg.OpenDetail)
+        v.key(ui.KeyIn.Escape, ui.Mods {}, UiMsg.Escape)
+
+        v.row("top", ui.Box { gap: 8.0, align: .Center }, |mut v| {
+            v.field("search", "Search", s.st.query, ui.FieldSpec {
+                w: .Fixed(460.0)
+                h: .Fixed(32.0)
+                style: field_st
+            }, |move text| -> UiMsg { .Query(move text) })
+            v.button("or", if s.st.or_mode { "Match any: on" } else { "Match any: off" }, UiMsg.ToggleOr)
+            v.button("clear", "Clear", UiMsg.Escape)
+            v.text("count", "${s.st.filtered.len()} / ${s.st.items.len()} matches", ui.StyleId.none())
+        })
+
+        v.row("tags", ui.Box { gap: 6.0, align: .Center }, |mut v| {
+            let n = std.num.min<u64>(s.st.tags.len(), 12u64)
+            if s.st.active_tag is .Some(active) {
+                v.row("active_tag", ui.Box { pad: ui.Insets.xy(6.0, 3.0), style: chip_st }, |mut v| {
+                    v.on_click(UiMsg.ClearTag)
+                    v.label("# ${active}")
+                })
+            }
+            for i in 0..n {
+                let active = match s.st.active_tag {
+                    .Some(name) => name == s.st.tags[i].name
+                    .None => false
+                }
+                v.row_ix(i, ui.Box { pad: ui.Insets.xy(6.0, 3.0), style: chip_st }, |mut v| {
+                    v.on_click(UiMsg.ToggleTag(i))
+                    v.label(if active { "[${s.st.tags[i].name} ${s.st.tags[i].count}]" } else { "${s.st.tags[i].name} ${s.st.tags[i].count}" })
+                })
+            }
+        })
+
+        v.row("content", ui.Box { h: .Fill, gap: 10.0 }, |mut v| {
+            v.col("grid", ui.Box { h: .Fill, gap: 6.0 }, |mut v| {
+                let total = s.st.filtered.len()
+                if total == 0u64 {
+                    v.label("No matches")
+                } else {
+                    let top = top_row_for(s.st.selected)
+                    let nrows = (total + GRID_COLS - 1u64) / GRID_COLS
+                    let end_row = std.num.min<u64>(nrows, top + VISIBLE_ROWS)
+                    for row in top..end_row {
+                        v.row_ix(row, ui.Box { gap: 6.0 }, |mut v| {
+                            for col in 0..GRID_COLS {
+                                let fi = row * GRID_COLS + col
+                                if fi < total {
+                                    let item_ix = s.st.filtered[fi]
+                                    if item_ix < s.st.items.len() {
+                                        let id = s.st.items[item_ix].id.clone()
+                                        let title = s.st.items[item_ix].display_title()
+                                        let selected = fi == s.st.selected
+                                        let tst = if selected { sel_st } else { tile_st }
+                                        v.col_ix(col, ui.Box {
+                                            w: .Fixed(172.0)
+                                            h: .Fixed(146.0)
+                                            pad: ui.Insets.all(4.0)
+                                            style: tst
+                                        }, |mut v| {
+                                            v.on_click(UiMsg.Select(fi))
+                                            let img = s.images.lookup(id)
+                                            if img is .Some(iid) {
+                                                v.image("thumb", ui.Size { w: 160.0, h: 120.0 }, iid)
+                                            } else {
+                                                v.rect("ph", ui.Box { w: .Fixed(160.0), h: .Fixed(120.0), style: ph_st })
+                                            }
+                                            v.label(title)
+                                        })
+                                    }
+                                }
+                            }
+                        })
+                    }
+                }
+            })
+
+            v.col("detail", ui.Box { w: .Fixed(310.0), h: .Fill, gap: 6.0, style: panel_st }, |mut v| {
+                if s.st.selected_item() is .Some(m) {
+                    v.label_styled(m.display_title(), chip_st)
+                    v.label("${m.width}x${m.height}  ${m.r#type}")
+                    if s.st.detail_open {
+                        if !m.imageSummary.is_empty() {
+                            v.label("Summary")
+                            v.label(m.imageSummary)
+                        }
+                        if !m.imageContext.is_empty() {
+                            v.label("Context")
+                            v.label(m.imageContext)
+                        }
+                        if m.patterns.len() > 0u64 {
+                            v.label("Patterns")
+                            for i in 0..m.patterns.len() {
+                                v.label("${m.patterns[i].name}  ${m.patterns[i].confidence}")
+                            }
+                        }
+                    } else {
+                        if !m.imageSummary.is_empty() {
+                            v.label(m.imageSummary)
+                        }
+                        v.label("Enter: details")
+                    }
+                } else {
+                    v.label("Select an item")
+                }
+            })
+        })
+    })
+}

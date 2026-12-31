@@ -1,0 +1,102 @@
+namespace snapgrid
+
+pub struct DupGroup {
+    hash: str = ""
+    ids: Vec<str> = []
+    size_bytes: u64 = 0
+    wasted_bytes: u64 = 0
+}
+
+priv struct DupFile {
+    hash: str
+    id: str
+    size: u64
+}
+
+priv fn has_media_ext(name: str) -> bool {
+    let l = lower_ascii(name)
+    l.ends_with(".png") || l.ends_with(".mp4") || l.ends_with(".jpg")
+}
+
+priv fn id_stem(name: str) -> str {
+    let l = lower_ascii(name)
+    if l.ends_with(".png") || l.ends_with(".mp4") || l.ends_with(".jpg") {
+        name[0..name.len() - 4].clone()
+    } else {
+        name.clone()
+    }
+}
+
+pub fn find_dupes(dir: str) -> Vec<DupGroup> needs { std.sys.Fs } {
+    let images = "${dir}/images"
+    let entries = std.sys.Fs.list(images) catch {
+        std.sys.IoError { .. } => return Vec.new()
+    }
+    let files: Vec<DupFile> = Vec.new()
+    for e in entries {
+        if !(e.kind is .File) { continue }
+        if !has_media_ext(e.name) { continue }
+        let path = "${images}/${e.name}"
+        let bytes = std.sys.Fs.read(path) catch {
+            std.sys.IoError { .. } => continue
+        }
+        let digest = std.hash.blake3(bytes)
+        files.push(DupFile {
+            hash: std.enc.hex_32(digest)
+            id: id_stem(e.name)
+            size: bytes.len()
+        })
+    }
+    files.sort_by { a, b => std.Ord.cmp(a.hash, b.hash) }
+    let groups: Vec<DupGroup> = Vec.new()
+    for i in 0..files.len() {
+        if i > 0 && files[i].hash == files[i - 1].hash { continue }
+        let end = loop (k: u64 = i + 1) {
+            if k >= files.len() || files[k].hash != files[i].hash { break k }
+            continue(k + 1)
+        }
+        let count = end - i
+        if count < 2 { continue }
+        let ids: Vec<str> = Vec.new()
+        for j in i..end {
+            ids.push(files[j].id.clone())
+        }
+        ids.sort()
+        let size = files[i].size
+        groups.push(DupGroup {
+            hash: files[i].hash.clone()
+            ids: ids
+            size_bytes: size
+            wasted_bytes: size * (count - 1)
+        })
+    }
+    groups.sort_by { a, b =>
+        let o = std.Ord.cmp(b.wasted_bytes, a.wasted_bytes)
+        if o is .Equal { std.Ord.cmp(a.hash, b.hash) } else { o }
+    }
+    groups
+}
+
+pub fn dupes_json(groups: Vec<DupGroup>) -> str {
+    let total: u64 = 0
+    for g in groups {
+        total += g.wasted_bytes
+    }
+    let out = std.bytes.Bytes.new()
+    let out = move out
+    out.push_str("{\"groups\":${groups.len()},\"wastedBytes\":${total},\"items\":[")
+    for i in 0..groups.len() {
+        if i > 0 { out.push_byte(',') }
+        let g = groups[i]
+        out.push_str("{\"hash\":")
+        out.push_str(json_str(g.hash))
+        out.push_str(",\"ids\":[")
+        for j in 0..g.ids.len() {
+            if j > 0 { out.push_byte(',') }
+            out.push_str(json_str(g.ids[j]))
+        }
+        out.push_str("],\"sizeBytes\":${g.size_bytes},\"wastedBytes\":${g.wasted_bytes}}")
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}

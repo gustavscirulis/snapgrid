@@ -1,0 +1,86 @@
+namespace snapgrid
+
+priv fn mk_meta(id: str, ty: str, created: str, space: Option<str>, patterns: Vec<Pattern>) -> Meta {
+    Meta { id: id.clone(), r#type: ty.clone(), createdAt: created.clone(), spaceId: space.clone(), patterns: patterns.clone() }
+}
+
+test "tag counts dedupe and round avg confidence" {
+    let p1 = Vec.new<Pattern>()
+    p1.push(Pattern { name: "dark-mode", confidence: 0.9 })
+    p1.push(Pattern { name: "dark-mode", confidence: 0.5 })
+    let p2 = Vec.new<Pattern>()
+    p2.push(Pattern { name: "dark-mode", confidence: 0.3333 })
+    p2.push(Pattern { name: "charts", confidence: 0.25 })
+    let items = [
+        mk_meta("a", "image", "2025-01-01", .None, p1),
+        mk_meta("b", "image", "2025-01-02", .None, p2),
+    ]
+    let cs = tag_counts(items)
+    assert cs.len() == 2
+    assert cs[0].name == "dark-mode"
+    assert cs[0].count == 3
+    let avg = cs[0].avg_confidence ?? -1.0
+    assert avg == 0.578
+    assert cs[1].name == "charts"
+    assert cs[1].count == 1
+    assert (cs[1].avg_confidence ?? -1.0) == 0.25
+
+    let j = tags_json(items)
+    let pretty = std.json.format_pretty(j) ?? ""
+    assert pretty.len() > 0
+    assert j.contains("\"totalTags\":2")
+    assert j.contains("\"avgConfidence\":0.578")
+    assert j.contains("\"avgConfidence\":0.25")
+}
+
+test "stats json empty catalog" {
+    let j = stats_json("/tmp/sg", [], [])
+    let pretty = std.json.format_pretty(j) ?? ""
+    assert pretty.len() > 0
+    assert j.contains("\"total\":0")
+    assert j.contains("\"tagged\":0")
+    assert j.contains("\"untagged\":0")
+    assert j.contains("\"distinctTags\":0")
+    assert j.contains("\"dateRange\":{\"earliest\":null,\"latest\":null}")
+    assert j.contains("\"byType\":{}")
+    assert j.contains("\"spaces\":[]")
+    assert j.contains("\"knownSpaces\":[]")
+    assert !j.contains("wasted")
+}
+
+test "stats json small catalog with two types and one space" {
+    let p = Vec.new<Pattern>()
+    p.push(Pattern { name: "dark-mode", confidence: 0.9 })
+    let items = [
+        mk_meta("img_1", "image", "2025-01-02T00:00:00.000Z", .Some("s1"), p),
+        mk_meta("vid_1", "video", "2025-01-01T00:00:00.000Z", .None, Vec.new<Pattern>()),
+    ]
+    let spaces = [Space { id: "s1", name: "Work" }].to_vec()
+    let j = stats_json("/tmp/sg", items, spaces)
+    let pretty = std.json.format_pretty(j) ?? ""
+    assert pretty.len() > 0
+    assert j.contains("\"storage\":\"/tmp/sg\"")
+    assert j.contains("\"total\":2")
+    assert j.contains("\"tagged\":1")
+    assert j.contains("\"untagged\":1")
+    assert j.contains("\"distinctTags\":1")
+    assert j.contains("\"earliest\":\"2025-01-01T00:00:00.000Z\"")
+    assert j.contains("\"latest\":\"2025-01-02T00:00:00.000Z\"")
+    assert j.contains("\"byType\":{\"image\":1,\"video\":1}")
+    assert j.contains("{\"spaceId\":\"s1\",\"name\":\"Work\",\"count\":1}")
+    assert j.contains("{\"spaceId\":null,\"name\":null,\"count\":1}")
+    assert j.contains("\"knownSpaces\":[{\"id\":\"s1\",\"name\":\"Work\"}]")
+    assert !j.contains("wasted")
+
+    let t = tags_json(items)
+    let tpretty = std.json.format_pretty(t) ?? ""
+    assert tpretty.len() > 0
+    assert t.contains("\"totalTags\":1")
+    assert t.contains("\"name\":\"dark-mode\"")
+    assert t.contains("\"count\":1")
+    assert t.contains("\"avgConfidence\":0.9")
+
+    let txt = stats_print("/tmp/sg", items, [Space { id: "s1", name: "Work" }].to_vec())
+    assert txt.contains("2 total, 1 tagged, 1 untagged")
+    assert txt.contains("dark-mode")
+}

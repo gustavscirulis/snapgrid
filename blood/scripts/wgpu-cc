@@ -1,0 +1,4 @@
+#!/bin/sh
+# Clang wrapper for building pkg/ui on Linux with wgpu-native outside system paths.
+prefix="${WGPU_HOME:-$HOME/.local/opt/wgpu-29}"
+exec clang -DUI_LINUX_HAS_WGPU=1 -I"$prefix/include" -L"$prefix/lib" -Wl,-rpath,"$prefix/lib" "$@"

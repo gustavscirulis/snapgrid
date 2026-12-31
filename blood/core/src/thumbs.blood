@@ -1,0 +1,88 @@
+namespace snapgrid
+
+@derive(std.Json)
+pub struct ThumbReport { generated: u64 = 0, failed: u64 = 0, skipped: u64 = 0 }
+
+pub fn has_thumbnail(dir: str, id: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists("${dir}/thumbnails/${id}.jpg") ?? false
+}
+
+priv fn thumbs_load_metas(dir: str) -> Vec<Meta> needs { std.sys.Fs } {
+    let out = Vec.new<Meta>()
+    let entries = try { std.sys.Fs.list("${dir}/metadata")? } catch {
+        _ => Vec.new<std.sys.DirEntry>()
+    }
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        if !name.ends_with(".json") { continue }
+        let text = try { std.sys.Fs.read_text("${dir}/metadata/${name}")? } catch { _ => continue }
+        let m = try { std.json.decode<Meta>(text)? } catch { _ => continue }
+        if m.id.is_empty() {
+            m.id = name[0..name.len() - 5].clone()
+        }
+        out.push(move m)
+    }
+    out
+}
+
+pub fn missing_thumbnails(dir: str) -> Vec<str> needs { std.sys.Fs } {
+    let out = Vec.new<str>()
+    let items = thumbs_load_metas(dir)
+    for i in 0..items.len() {
+        let m = items[i]
+        if !has_thumbnail(dir, m.id) {
+            out.push(m.id.clone())
+        }
+    }
+    out
+}
+
+pub fn ensure_thumbnail(dir: str, m: Meta) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let src = media_path_of(dir, m)
+    if src.is_empty() { return false }
+    if !(std.sys.Fs.exists(src) ?? false) { return false }
+    let dest = "${dir}/thumbnails/${m.id}.jpg"
+    try { std.sys.Fs.make_dir_all("${dir}/thumbnails")? } catch { _ => {} }
+    if m.is_video() {
+        // Grab a frame at 1s; fall back to the first frame for very short clips.
+        let made = video_frame_at(src, dest, "1")
+        if made { return true }
+        return video_frame_at(src, dest, "0")
+    }
+    let cmd = std.sys.command("magick")
+    cmd.args = [src, "-resize", "800x>", "-quality", "90", "jpeg:${dest}"]
+    let _ran = try {
+        let _out = std.sys.Process.run(cmd)?
+        true
+    } catch { _ => false }
+    std.sys.Fs.exists(dest) ?? false
+}
+
+priv fn video_frame_at(src: str, dest: str, ss: str) -> bool needs { std.sys.Fs, std.sys.Process } {
+    let cmd = std.sys.command("ffmpeg")
+    cmd.args = ["-nostdin".clone(), "-y".clone(), "-loglevel".clone(), "error".clone(), "-ss".clone(), ss.clone(), "-i".clone(), src.clone(), "-frames:v".clone(), "1".clone(), "-vf".clone(), "scale=min(800\\,iw):-2".clone(), "-q:v".clone(), "3".clone(), dest.clone()]
+    let ran = try {
+        let _out = std.sys.Process.run(cmd)?
+        true
+    } catch { _ => false }
+    ran && (std.sys.Fs.exists(dest) ?? false)
+}
+
+pub fn generate_missing(dir: str, limit: u64) -> ThumbReport needs { std.sys.Fs, std.sys.Process } {
+    let rep = ThumbReport {}
+    let items = thumbs_load_metas(dir)
+    for i in 0..items.len() {
+        let m = items[i]
+        if has_thumbnail(dir, m.id) {
+            rep.skipped += 1
+            continue
+        }
+        if limit != 0 && rep.generated + rep.failed >= limit { break }
+        if ensure_thumbnail(dir, m) {
+            rep.generated += 1
+        } else {
+            rep.failed += 1
+        }
+    }
+    rep
+}

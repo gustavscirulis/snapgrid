@@ -1,0 +1,43 @@
+namespace snapgrid
+
+priv fn wfile(path: str, body: str) needs { std.sys.Fs } {
+    try { std.sys.Fs.write(path, std.bytes.of_str(body))? } catch { _ => {} }
+}
+
+test "trash lifecycle moves lists restores and empties" {
+    provide { std.sys.SystemFs } {
+        let root = "/tmp/snapgrid-trash-test"
+        try { std.sys.Fs.remove_tree(root)? } catch { _ => {} }
+        try { std.sys.Fs.make_dir_all("${root}/images")? } catch { _ => assert false }
+        try { std.sys.Fs.make_dir_all("${root}/metadata")? } catch { _ => assert false }
+        try { std.sys.Fs.make_dir_all("${root}/thumbnails")? } catch { _ => assert false }
+        let meta = r#"{"id":"img_1","type":"image","width":10,"height":20,"createdAt":"2025-01-01T00:00:00.000Z","title":"T","filePath":"/x.png"}"#
+        wfile("${root}/metadata/img_1.json", meta)
+        wfile("${root}/images/img_1.png", "PNG")
+        wfile("${root}/thumbnails/img_1.jpg", "JPG")
+        try { std.sys.Fs.make_dir_all("${root}/.trash/metadata")? } catch { _ => {} }
+        wfile("${root}/.trash/metadata/bad.json", "{not json")
+
+        assert trash_item(root, "img_1")
+        assert std.sys.Fs.exists("${root}/.trash/metadata/img_1.json") ?? false
+        assert std.sys.Fs.exists("${root}/.trash/images/img_1.png") ?? false
+        assert std.sys.Fs.exists("${root}/.trash/thumbnails/img_1.jpg") ?? false
+        assert !(std.sys.Fs.exists("${root}/metadata/img_1.json") ?? true)
+
+        let listed = list_trash(root)
+        assert listed.len() == 1
+        assert listed[0].id == "img_1"
+
+        assert restore_item(root, "img_1")
+        assert std.sys.Fs.exists("${root}/metadata/img_1.json") ?? false
+        assert std.sys.Fs.exists("${root}/images/img_1.png") ?? false
+        assert std.sys.Fs.exists("${root}/thumbnails/img_1.jpg") ?? false
+
+        assert trash_item(root, "img_1")
+        let removed = empty_trash(root)
+        assert removed == 2
+        assert !(std.sys.Fs.exists("${root}/.trash") ?? true)
+
+        try { std.sys.Fs.remove_tree(root)? } catch { _ => {} }
+    }
+}

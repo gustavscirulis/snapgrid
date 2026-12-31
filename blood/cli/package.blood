@@ -1,0 +1,11 @@
+Package {
+    name: "snapgrid-cli"
+    src: "src"
+    entry: "snapgrid.cli.main"
+    caps: [.Fs, .Env, .Process, .Stdio, .Clock, .Random, .Net, .Scheduler]
+    deps: [
+        Dep { name: "snapgrid", caps: [.Clock, .Env, .Fs, .Process, .Random, .Stdio] }
+        Dep { name: "http", source: .Blood, caps: [.Clock, .Fs, .Net, .Process, .Random, .Scheduler] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
+    ]
+}

@@ -1,0 +1,46 @@
+namespace snapgrid
+
+test "redact shapes" {
+    assert redact("") == "(unset)"
+    assert redact("12345678") == "***"
+    assert redact("123456789") == "1234…6789"
+    assert redact("sk-abcdef123456") == "sk-a…3456"
+}
+
+test "env key is trimmed and preferred" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("DEEPSEEK_API_KEY", "  sk-env  ")
+        std.sys.Fs.make_dir_all("/home/u/.config/SnapGrid")?
+        std.sys.Fs.write("/home/u/.config/SnapGrid/keys.json", b"{\"deepseek\":\"sk-file\"}")?
+        assert resolve_api_key("deepseek") is .Some("sk-env")
+    }
+}
+
+test "empty env falls back to keys.json" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Env.Test.set("DEEPSEEK_API_KEY", "   ")
+        std.sys.Fs.make_dir_all("/home/u/.config/SnapGrid")?
+        std.sys.Fs.write("/home/u/.config/SnapGrid/keys.json", b"{\"deepseek\":\"  sk-file  \",\"openai\":\"sk-o\"}")?
+        assert resolve_api_key("deepseek") is .Some("sk-file")
+        assert resolve_api_key("openai") is .Some("sk-o")
+    }
+}
+
+test "missing keys file returns none" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/none")
+        assert resolve_api_key("deepseek") is .None
+        assert resolve_api_key("bogus") is .None
+    }
+}
+
+test "corrupt keys file returns none" {
+    provide { std.sys.Env.Test, std.sys.MemFs } {
+        std.sys.Env.Test.set("HOME", "/home/u")
+        std.sys.Fs.make_dir_all("/home/u/.config/SnapGrid")?
+        std.sys.Fs.write("/home/u/.config/SnapGrid/keys.json", b"not json")?
+        assert resolve_api_key("claude") is .None
+    }
+}

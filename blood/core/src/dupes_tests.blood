@@ -1,0 +1,50 @@
+namespace snapgrid
+
+test "find_dupes groups identical media and ignores unique files" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/store/images")?
+        let same = std.bytes.of_str("identical-image-bytes")
+        std.sys.Fs.write("/store/images/img_a.png", same)?
+        std.sys.Fs.write("/store/images/img_b.png", same)?
+        std.sys.Fs.write("/store/images/img_c.png", std.bytes.of_str("different"))?
+        let groups = find_dupes("/store")
+        assert groups.len() == 1
+        let g = groups[0]
+        assert g.ids.len() == 2
+        assert g.ids[0] == "img_a"
+        assert g.ids[1] == "img_b"
+        assert g.size_bytes == 21
+        assert g.wasted_bytes == 21
+        assert g.hash.len() == 64
+    }
+}
+
+test "find_dupes returns empty on empty or missing directory" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/store/images")?
+        assert find_dupes("/store").len() == 0
+        assert find_dupes("/nowhere").len() == 0
+    }
+}
+
+test "dupes_json emits exact shape and sorts by wasted desc" {
+    provide { std.sys.MemFs } {
+        std.sys.Fs.make_dir_all("/store/images")?
+        let big = std.bytes.of_str("aaaaaaaaaa")
+        let small = std.bytes.of_str("bb")
+        std.sys.Fs.write("/store/images/img_1.png", big)?
+        std.sys.Fs.write("/store/images/img_2.png", big)?
+        std.sys.Fs.write("/store/images/img_3.png", big)?
+        std.sys.Fs.write("/store/images/img_4.png", small)?
+        std.sys.Fs.write("/store/images/img_5.png", small)?
+        let groups = find_dupes("/store")
+        assert groups.len() == 2
+        assert groups[0].wasted_bytes == 20
+        assert groups[1].wasted_bytes == 2
+        let j = dupes_json(groups)
+        assert j.contains("\"groups\":2")
+        assert j.contains("\"wastedBytes\":22")
+        assert j.contains("\"ids\":[\"img_1\",\"img_2\",\"img_3\"]")
+        assert j.contains("\"sizeBytes\":10")
+    }
+}

@@ -1,0 +1,272 @@
+namespace snapgrid.cli
+
+priv fn emit(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.write_out(std.bytes.of_str(s)) catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn emit_err(s: str) needs { std.sys.Stdio } {
+    std.sys.Stdio.eprintln(s)
+}
+
+priv fn parse_u64(s: str, fallback: u64) -> u64 {
+    let t = s.trim()
+    if t.is_empty() { return fallback }
+    let n: u64 = 0
+    for i in 0..t.len() {
+        let c = t.byte(i)
+        if c < '0' || c > '9' { return fallback }
+        n = n * 10 + (c - 48u8).to_u64()
+    }
+    n
+}
+
+priv fn flag_value(a: [str], i: u64, name: str) -> Option<str> {
+    let cur = a[i]
+    let eq = "${name}="
+    if cur.starts_with(eq) { return .Some(cur[eq.len()..cur.len()].clone()) }
+    if cur == name && i + 1 < a.len() { return .Some(a[i + 1].clone()) }
+    .None
+}
+
+pub fn cmd_search(a: Vec<str>, storage: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let limit: u64 = 20
+    let or_mode: bool = false
+    let tag: Option<str> = .None
+    let space: Option<str> = .None
+    let json: bool = false
+    let words = std.bytes.Bytes.new()
+    let words = move words
+    let i: u64 = 0
+    while i < a.len() {
+        let cur = a[i]
+        if cur == "--json" { json = true }
+        else if cur == "--or" { or_mode = true }
+        else if cur == "--limit" || cur.starts_with("--limit=") {
+            if flag_value(a, i, "--limit") is .Some(v) {
+                limit = parse_u64(v, 20)
+                if cur == "--limit" { i += 1 }
+            }
+        }
+        else if cur == "--tag" || cur.starts_with("--tag=") {
+            if flag_value(a, i, "--tag") is .Some(v) {
+                tag = .Some(v)
+                if cur == "--tag" { i += 1 }
+            }
+        }
+        else if cur == "--space" || cur.starts_with("--space=") {
+            if flag_value(a, i, "--space") is .Some(v) {
+                space = .Some(v)
+                if cur == "--space" { i += 1 }
+            }
+        }
+        else if cur.starts_with("--") {
+            // unknown option: ignore
+        }
+        else {
+            if words.len() > 0 { words.push_byte(' ') }
+            words.push_str(cur)
+        }
+        i += 1
+    }
+    let query = words.to_str() ?? ""
+    let query = query.trim()
+    if query.is_empty() {
+        emit_err("search needs a query")
+        return 2u8
+    }
+    if limit > 100 { limit = 100 }
+    let cat = snapgrid.catalog_load(storage)
+    let opts = snapgrid.SearchOptions { or_mode: or_mode, limit: limit, tag: tag, space: space }
+    let hits = snapgrid.search(cat.items, query, opts)
+    if json {
+        emit("${snapgrid.search_json(storage, query, cat.items, hits)}\n")
+        return 0u8
+    }
+    if hits.len() == 0 {
+        emit("No matches for \"${query}\" (${cat.items.len()} items in catalog).\n")
+        return 0u8
+    }
+    let out = std.bytes.Bytes.new()
+    let out = move out
+    for k in 0..hits.len() {
+        let h = hits[k]
+        let m = cat.items[h.index]
+        out.push_str(m.id)
+        out.push_str(" | ")
+        out.push_str(m.display_title())
+        out.push_str(" | ${h.score} | ")
+        out.push_str(snapgrid.media_path_of(storage, m))
+        out.push_byte('\n')
+    }
+    out.push_str("${hits.len()} result(s)\n")
+    emit(out.to_str() ?? "")
+    0u8
+}
+
+pub fn cmd_list(a: Vec<str>, storage: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let limit: u64 = 50
+    let offset: u64 = 0
+    let tag: Option<str> = .None
+    let space: Option<str> = .None
+    let json: bool = false
+    let i: u64 = 0
+    while i < a.len() {
+        let cur = a[i]
+        if cur == "--json" { json = true }
+        else if cur == "--limit" || cur.starts_with("--limit=") {
+            if flag_value(a, i, "--limit") is .Some(v) {
+                limit = parse_u64(v, 50)
+                if cur == "--limit" { i += 1 }
+            }
+        }
+        else if cur == "--offset" || cur.starts_with("--offset=") {
+            if flag_value(a, i, "--offset") is .Some(v) {
+                offset = parse_u64(v, 0)
+                if cur == "--offset" { i += 1 }
+            }
+        }
+        else if cur == "--tag" || cur.starts_with("--tag=") {
+            if flag_value(a, i, "--tag") is .Some(v) {
+                tag = .Some(v)
+                if cur == "--tag" { i += 1 }
+            }
+        }
+        else if cur == "--space" || cur.starts_with("--space=") {
+            if flag_value(a, i, "--space") is .Some(v) {
+                space = .Some(v)
+                if cur == "--space" { i += 1 }
+            }
+        }
+        i += 1
+    }
+    let cat = snapgrid.catalog_load(storage)
+    let hits = snapgrid.list_filtered(cat.items, tag, space, offset, limit)
+    if json {
+        let out = std.bytes.Bytes.new()
+        let out = move out
+        out.push_str("{\"count\":${hits.len()},\"items\":[")
+        for k in 0..hits.len() {
+            if k > 0 { out.push_byte(',') }
+            out.push_str(snapgrid.item_json(storage, cat.items[hits[k].index], .None))
+        }
+        out.push_str("],\"offset\":${offset},\"limit\":${limit},\"tag\":")
+        match tag {
+            .Some(t) => out.push_str(snapgrid.json_str(t))
+            .None => out.push_str("null")
+        }
+        out.push_str(",\"space\":")
+        match space {
+            .Some(sp) => out.push_str(snapgrid.json_str(sp))
+            .None => out.push_str("null")
+        }
+        out.push_byte('}')
+        emit("${out.to_str() ?? "{}"}\n")
+        return 0u8
+    }
+    let out = std.bytes.Bytes.new()
+    let out = move out
+    for k in 0..hits.len() {
+        let m = cat.items[hits[k].index]
+        out.push_str(m.id)
+        out.push_str(" | ")
+        out.push_str(m.display_title())
+        out.push_byte('\n')
+    }
+    emit(out.to_str() ?? "")
+    0u8
+}
+
+priv fn positional_id(a: [str]) -> str {
+    for k in 0..a.len() {
+        if !a[k].starts_with("--") { return a[k].clone() }
+    }
+    ""
+}
+
+priv fn has_json(a: [str]) -> bool {
+    for k in 0..a.len() {
+        if a[k] == "--json" { return true }
+    }
+    false
+}
+
+pub fn cmd_show(a: Vec<str>, storage: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let id = positional_id(a)
+    if id.is_empty() {
+        emit_err("show needs an id")
+        return 2u8
+    }
+    let cat = snapgrid.catalog_load(storage)
+    let idx = snapgrid.find_index(cat.items, id)
+    if idx is .None {
+        emit_err("not found: ${id}")
+        return 1u8
+    }
+    let i = match idx { .Some(v) => v, .None => 0 }
+    let m = cat.items[i]
+    let text = snapgrid.item_json(storage, m, .None)
+    emit("${text}\n")
+    0u8
+}
+
+pub fn cmd_path(a: Vec<str>, storage: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let id = positional_id(a)
+    if id.is_empty() {
+        emit_err("path needs an id")
+        return 2u8
+    }
+    let cat = snapgrid.catalog_load(storage)
+    let idx = snapgrid.find_index(cat.items, id)
+    if idx is .None {
+        emit_err("not found: ${id}")
+        return 1u8
+    }
+    let i = match idx { .Some(v) => v, .None => 0 }
+    let m = cat.items[i]
+    let p = snapgrid.media_path_of(storage, m)
+    if has_json(a) {
+        emit("{\"id\":${snapgrid.json_str(m.id)},\"path\":${snapgrid.json_str(p)}}\n")
+    } else {
+        emit("${p}\n")
+    }
+    0u8
+}
+
+pub fn cmd_tags(a: Vec<str>, storage: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cat = snapgrid.catalog_load(storage)
+    let json = has_json(a)
+    if json {
+        emit("${snapgrid.tags_json(cat.items)}\n")
+        return 0u8
+    }
+    let tags = snapgrid.tag_counts(cat.items)
+    if tags.len() == 0 {
+        emit("No tags yet (no patterns on any item).\n")
+        return 0u8
+    }
+    let out = std.bytes.Bytes.new()
+    let out = move out
+    for k in 0..tags.len() {
+        let t = tags[k]
+        out.push_str(t.name)
+        out.push_str("  ${t.count}")
+        match t.avg_confidence {
+            .Some(c) => out.push_str("  avg=${c}")
+            .None => {}
+        }
+        out.push_byte('\n')
+    }
+    emit(out.to_str() ?? "")
+    0u8
+}
+
+pub fn cmd_stats(a: Vec<str>, storage: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let cat = snapgrid.catalog_load(storage)
+    if has_json(a) {
+        emit("${snapgrid.stats_json(storage, cat.items, cat.spaces)}\n")
+    } else {
+        let text = snapgrid.stats_print(storage, cat.items, cat.spaces)
+        if text.ends_with("\n") { emit(text) } else { emit("${text}\n") }
+    }
+    0u8
+}

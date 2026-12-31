@@ -1,0 +1,71 @@
+namespace snapgrid
+
+test "export_jsonl writes one line per item with each id" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("snapgrid-export-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let items: Vec<Meta> = [
+            Meta { id: "img_a", createdAt: "2025-01-01T00:00:00.000Z", title: "A" },
+            Meta { id: "img_b", createdAt: "2025-01-02T00:00:00.000Z", title: "B" },
+        ]
+        let out = "${root}/out.jsonl"
+        let n = export_jsonl(root, items, out)
+        assert n == 2
+        let text = std.sys.Fs.read_text(out)?
+        let lines = text.lines()
+        let count: u64 = 0
+        for i in 0..lines.len() {
+            if lines[i].trim().len() > 0u64 { count += 1u64 }
+        }
+        assert count == 2u64
+        let first = lines[0]
+        let second = lines[1]
+        assert first.contains("img_a")
+        assert second.contains("img_b")
+    }
+}
+
+test "import_file copies png, reads magick dims, writes metadata" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("snapgrid-import-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let src = "${root}/src.png"
+        let cmd = std.sys.command("magick")
+        cmd.args = ["-size", "20x10", "xc:red", src.clone()]
+        let ran = try { std.sys.Process.run(cmd)? } catch { _ => { assert false; return } }
+        assert ran.status is std.sys.Exit.Code { code: 0u8 }
+
+        let got = import_file(root, src, .Some("work"))
+        let .Some(m) = got else { assert false; return }
+        assert m.id.starts_with("img_")
+        assert m.r#type == "image"
+        assert m.width == 20
+        assert m.height == 10
+        assert m.title.is_empty()
+        assert m.patterns.len() == 0
+        assert m.createdAt.len() == 24
+        assert m.createdAt.ends_with(".000Z")
+        if m.spaceId is .Some(s) { assert s == "work" } else { assert false }
+
+        let image_path = "${root}/images/${m.id}.png"
+        assert std.sys.Fs.exists(image_path) ?? false
+        let meta_path = "${root}/metadata/${m.id}.json"
+        assert std.sys.Fs.exists(meta_path) ?? false
+        let raw = std.sys.Fs.read_text(meta_path)?
+        let back = std.json.decode<Meta>(raw) ?? { assert false; Meta {} }
+        assert back.id == m.id
+        assert back.width == 20
+        assert back.height == 10
+    }
+}
+
+test "import_file missing input returns none" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("snapgrid-import-missing-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        assert import_file(root, "${root}/nope.png", .None) is .None
+    }
+}

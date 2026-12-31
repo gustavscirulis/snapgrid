@@ -1,0 +1,160 @@
+namespace snapgrid.cli
+
+pub fn prog_version() -> str { "0.1.0" }
+
+priv fn usage_text() -> str {
+    let s: str = "snapgrid - fast local screenshot catalog\n\n"
+    s.push("Usage: snapgrid <command> [options]\n")
+    s.push("Global: --storage DIR (before or after command), --help/-h, --version\n\n")
+    s.push("Commands:\n")
+    s.push("  search <words...> [--limit N] [--or] [--tag NAME] [--space ID|none] [--json]\n")
+    s.push("  list [--tag NAME] [--space ID|none] [--limit N] [--offset N] [--json]\n")
+    s.push("  show <id> [--json]\n")
+    s.push("  path <id> [--json]\n")
+    s.push("  tags [--json]\n")
+    s.push("  stats [--json]\n")
+    s.push("  dupes [--json]\n")
+    s.push("  scan [--json]\n")
+    s.push("  ocr [--limit N] [--force] [--json]\n")
+    s.push("  tag [--limit N] [--force] [--dry-run] [--model M] [--json]\n")
+    s.push("  thumbs [--limit N] [--json]\n")
+    s.push("  trash list [--json] | put <id> | restore <id> | empty [--json]\n")
+    s.push("  import <path>... [--space ID]\n")
+    s.push("  export [--out FILE]\n")
+    s.push("  spaces list | add <id> <name> | rm <id> | assign <spaceId|none> <itemId>...\n")
+    s.push("  open <id>\n")
+    s.push("  mcp                    line-delimited JSON-RPC MCP server on stdio\n")
+    s.push("  serve [--port N]       local read-only web UI (default port 8787)\n")
+    s.push("  help                   show this help\n")
+    s.push("  version                show version\n")
+    s
+}
+
+priv fn write_text(s: str) -> () needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    b.push_str(s)
+    try { std.sys.Stdio.write_out(b.view_of())? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn parse_port(s: str) -> Option<u16> {
+    let n = try { std.num.parse_u64(s.trim())? } catch { _ => return .None }
+    if n == 0u64 || n > 65535u64 { return .None }
+    .Some(n.to_u16())
+}
+
+pub fn main() -> u8 {
+    provide { http.Client.Host, tls.Unaudited } {
+        let argv = std.os.args()
+        let storage_opt: Option<str> = .None
+        let port: u16 = 8787u16
+        let want_help: bool = false
+        let want_version: bool = false
+        let bad: Option<str> = .None
+        let command: Option<str> = .None
+        let cmd_args: Vec<str> = Vec.new<str>()
+
+        loop (i: u64 = 0) {
+            if i >= argv.len() { break }
+            let arg = argv[i]
+            if arg == "--storage" {
+                if i + 1 >= argv.len() {
+                    bad = .Some("--storage requires a directory")
+                    break
+                }
+                storage_opt = .Some(argv[i + 1].clone())
+                continue(i + 2)
+            }
+            if arg == "--port" {
+                if i + 1 >= argv.len() {
+                    bad = .Some("--port requires a number")
+                    break
+                }
+                let parsed = parse_port(argv[i + 1])
+                if parsed is .Some(p) {
+                    port = p
+                } else {
+                    bad = .Some("--port requires a number 1-65535")
+                    break
+                }
+                continue(i + 2)
+            }
+            if arg == "--help" || arg == "-h" {
+                want_help = true
+                continue(i + 1)
+            }
+            if arg == "--version" {
+                want_version = true
+                continue(i + 1)
+            }
+            if command is .None {
+                if arg.starts_with("-") {
+                    bad = .Some("unknown option: ${arg}")
+                    break
+                }
+                command = .Some(arg.clone())
+                continue(i + 1)
+            }
+            cmd_args.push(arg.clone())
+            continue(i + 1)
+        }
+
+        if bad is .Some(msg) {
+            std.sys.Stdio.eprintln("snapgrid: ${msg}")
+            std.sys.Stdio.eprintln(usage_text())
+            return 2u8
+        }
+        if want_version {
+            write_text("snapgrid ${prog_version()} (blood)\n")
+            return 0u8
+        }
+        if want_help {
+            write_text(usage_text())
+            return 0u8
+        }
+        if command is .None {
+            std.sys.Stdio.eprintln(usage_text())
+            return 2u8
+        }
+
+        let cmd = command.unwrap_or("")
+        if cmd == "help" {
+            write_text(usage_text())
+            return 0u8
+        }
+        if cmd == "version" {
+            write_text("snapgrid ${prog_version()} (blood)\n")
+            return 0u8
+        }
+
+        let storage = match storage_opt {
+            .Some(dir) => dir,
+            .None => snapgrid.storage_resolve()
+        }
+
+        match cmd {
+            "search" => cmd_search(cmd_args, storage),
+            "list" => cmd_list(cmd_args, storage),
+            "show" => cmd_show(cmd_args, storage),
+            "path" => cmd_path(cmd_args, storage),
+            "tags" => cmd_tags(cmd_args, storage),
+            "stats" => cmd_stats(cmd_args, storage),
+            "tag" => cmd_tag(cmd_args, storage),
+            "ocr" => cmd_ocr(cmd_args, storage),
+            "thumbs" => cmd_thumbs(cmd_args, storage),
+            "dupes" => cmd_dupes(cmd_args, storage),
+            "trash" => cmd_trash(cmd_args, storage),
+            "import" => cmd_import(cmd_args, storage),
+            "export" => cmd_export(cmd_args, storage),
+            "spaces" => cmd_spaces(cmd_args, storage),
+            "open" => cmd_open(cmd_args, storage),
+            "scan" => cmd_scan(cmd_args, storage),
+            "mcp" => serve_stdio(storage),
+            "serve" => serve_http(storage, port),
+            _ => {
+                std.sys.Stdio.eprintln("snapgrid: unknown command: ${cmd}")
+                std.sys.Stdio.eprintln(usage_text())
+                2u8
+            }
+        }
+    }
+}

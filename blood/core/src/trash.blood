@@ -1,0 +1,75 @@
+namespace snapgrid
+
+priv fn base_dir(dir: str) -> str {
+    if dir.len() > 1 && dir.ends_with("/") { dir[0..dir.len() - 1].clone() } else { dir.clone() }
+}
+
+priv fn ensure_dir(path: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.make_dir_all(path)?; true } catch { _ => false }
+}
+
+/// Move `from` to `to_dir/<name>` if `from` exists. True when the move succeeded.
+priv fn move_into(from: str, to_dir: str, name: str) -> bool needs { std.sys.Fs } {
+    if !(std.sys.Fs.exists(from) ?? false) { return false }
+    if !ensure_dir(to_dir) { return false }
+    let to = "${to_dir}/${name}"
+    try { std.sys.Fs.rename(from, to)?; true } catch { _ => false }
+}
+
+pub fn trash_item(dir: str, id: str) -> bool needs { std.sys.Fs } {
+    let b = base_dir(dir)
+    let trash = "${b}/.trash"
+    let ok = move_into("${b}/metadata/${id}.json", "${trash}/metadata", "${id}.json")
+    let _ = move_into("${b}/images/${id}.png", "${trash}/images", "${id}.png")
+    let _ = move_into("${b}/images/${id}.mp4", "${trash}/images", "${id}.mp4")
+    let _ = move_into("${b}/thumbnails/${id}.jpg", "${trash}/thumbnails", "${id}.jpg")
+    ok
+}
+
+pub fn restore_item(dir: str, id: str) -> bool needs { std.sys.Fs } {
+    let b = base_dir(dir)
+    let trash = "${b}/.trash"
+    let ok = move_into("${trash}/metadata/${id}.json", "${b}/metadata", "${id}.json")
+    let _ = move_into("${trash}/images/${id}.png", "${b}/images", "${id}.png")
+    let _ = move_into("${trash}/images/${id}.mp4", "${b}/images", "${id}.mp4")
+    let _ = move_into("${trash}/thumbnails/${id}.jpg", "${b}/thumbnails", "${id}.jpg")
+    ok
+}
+
+pub fn list_trash(dir: str) -> Vec<Meta> needs { std.sys.Fs } {
+    let out = Vec.new<Meta>()
+    let meta_dir = "${base_dir(dir)}/.trash/metadata"
+    let entries = try { std.sys.Fs.list(meta_dir)? } catch {
+        _ => Vec.new<std.sys.DirEntry>()
+    }
+    for i in 0..entries.len() {
+        let name = entries[i].name.clone()
+        if !(entries[i].kind is .File) { continue }
+        if !name.ends_with(".json") { continue }
+        let text = try { std.sys.Fs.read_text("${meta_dir}/${name}")? } catch { _ => continue }
+        let m = try { std.json.decode<Meta>(text)? } catch { _ => continue }
+        if m.id.is_empty() {
+            m.id = name[0..name.len() - 5].clone()
+        }
+        out.push(move m)
+    }
+    out.sort_by { a, b =>
+        let c = std.Ord.cmp(b.createdAt, a.createdAt)
+        if c is .Equal { std.Ord.cmp(b.id, a.id) } else { c }
+    }
+    out
+}
+
+pub fn empty_trash(dir: str) -> u64 needs { std.sys.Fs } {
+    let trash = "${base_dir(dir)}/.trash"
+    let meta_dir = "${trash}/metadata"
+    let entries = try { std.sys.Fs.list(meta_dir)? } catch {
+        _ => Vec.new<std.sys.DirEntry>()
+    }
+    let count: u64 = 0
+    for i in 0..entries.len() {
+        if entries[i].name.ends_with(".json") { count += 1 }
+    }
+    try { std.sys.Fs.remove_tree(trash)? } catch { _ => {} }
+    count
+}

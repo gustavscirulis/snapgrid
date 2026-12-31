@@ -1,0 +1,13 @@
+namespace snapgrid
+
+test "meta json roundtrip keeps type key" {
+    let raw = r#"{"id":"img_1","type":"image","width":10,"height":20,"createdAt":"2025-01-01T00:00:00.000Z","title":"T","filePath":"/x.png","spaceId":null,"imageContext":"C","imageSummary":"S","patterns":[{"name":"dark-mode","confidence":0.9}]}"#
+    let m = std.json.decode<Meta>(raw) ?? { assert false; Meta {} }
+    assert m.id == "img_1"
+    assert m.width == 10
+    assert m.spaceId.is_none()
+    assert m.patterns.len() == 1
+    assert m.patterns[0].name == "dark-mode"
+    let enc = std.json.encode(m)
+    assert enc.contains("\"type\":\"image\"")
+}

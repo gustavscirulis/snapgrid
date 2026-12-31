@@ -1,0 +1,481 @@
+namespace snapgrid.cli
+
+priv fn out(s: str) needs { std.sys.Stdio } {
+    try { std.sys.Stdio.write_out(s)? } catch { std.sys.IoError { .. } => () }
+}
+
+priv fn has_flag(a: [str], flag: str) -> bool {
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] == flag { return true }
+        i += 1
+    }
+    false
+}
+
+priv fn opt_value(a: [str], flag: str) -> Option<str> {
+    let i: u64 = 0
+    while i < a.len() {
+        if a[i] == flag && i + 1 < a.len() { return .Some(a[i + 1].clone()) }
+        i += 1
+    }
+    .None
+}
+
+priv fn parse_u64_opt(s: str) -> Option<u64> {
+    let v = try { std.num.parse_u64(s.trim())? } catch { _ => return .None }
+    .Some(v)
+}
+
+priv fn u64_flag(a: [str], flag: str, default: u64) -> u64 {
+    match opt_value(a, flag) {
+        .Some(s) => match parse_u64_opt(s) {
+            .Some(n) => n,
+            .None => default,
+        },
+        .None => default,
+    }
+}
+
+priv fn exists_ok(p: str) -> bool needs { std.sys.Fs } {
+    try { std.sys.Fs.exists(p)? } catch { _ => false }
+}
+
+priv fn join_from(a: [str], start: u64) -> str {
+    let b = std.bytes.Bytes.new()
+    let b = move b
+    let i = start
+    while i < a.len() {
+        if i > start { b.push_byte(' ') }
+        b.push_str(a[i])
+        i += 1
+    }
+    b.to_str() ?? ""
+}
+
+priv fn spaces_json(spaces: Vec<snapgrid.Space>) -> str {
+    let b = std.bytes.Bytes.new()
+    let b = move b
+    b.push_str("{\"spaces\":[")
+    for i in 0..spaces.len() {
+        if i > 0 { b.push_byte(',') }
+        b.push_str("{\"id\":")
+        b.push_str(snapgrid.json_str(spaces[i].id))
+        b.push_str(",\"name\":")
+        b.push_str(snapgrid.json_str(spaces[i].name))
+        b.push_str("}")
+    }
+    b.push_str("]}")
+    b.to_str() ?? "{\"spaces\":[]}"
+}
+
+/// Removes `space_id` from every item that points at it (used by `spaces rm`).
+priv fn clear_space_from_items(storage: str, space_id: str) -> u64 needs { std.sys.Fs } {
+    let cat = snapgrid.catalog_load(storage)
+    let n: u64 = 0
+    for i in 0..cat.items.len() {
+        let m = cat.items[i]
+        match m.spaceId {
+            .Some(s) => {
+                if s == space_id {
+                    if snapgrid.meta_patch(storage, m.id, "{\"spaceId\":null}") { n += 1 }
+                }
+            },
+            .None => {}
+        }
+    }
+    n
+}
+
+pub fn cmd_tag(a: Vec<str>, storage: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Env } {
+    let view = a.view_of()
+    let limit = u64_flag(view, "--limit", 0u64)
+    let force = has_flag(view, "--force")
+    let dry_run = has_flag(view, "--dry-run")
+    let as_json = has_flag(view, "--json")
+    let model = match opt_value(view, "--model") {
+        .Some(m) => m,
+        .None => "deepseek-chat".clone(),
+    }
+    let key = match snapgrid.resolve_api_key("deepseek") {
+        .Some(k) => k,
+        .None => {
+            if dry_run {
+                "".clone()
+            } else {
+                std.sys.Stdio.eprintln("snapgrid tag: missing DeepSeek API key (set DEEPSEEK_API_KEY or ~/.config/SnapGrid/keys.json)")
+                return 2u8
+            }
+        }
+    }
+    let opts = snapgrid.TagOptions {
+        limit: limit,
+        force: force,
+        dry_run: dry_run,
+        model: model,
+        ..snapgrid.TagOptions {}
+    }
+    let rep = snapgrid.tag_catalog(storage, key, opts)
+    if as_json {
+        out("{\"tagged\":${rep.tagged},\"skipped\":${rep.skipped},\"failed\":${rep.failed},\"tokensIn\":${rep.tokens_in},\"tokensOut\":${rep.tokens_out}}\n")
+    } else {
+        out("tagged ${rep.tagged} skipped ${rep.skipped} failed ${rep.failed}\n")
+    }
+    0u8
+}
+
+priv fn ocr_fields(text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let b = move b
+    b.push_str("{\"ocrText\":")
+    b.push_str(snapgrid.json_str(text))
+    b.push_str(",\"tagOcrEngine\":\"tesseract\",\"tagOcrChars\":${text.len()}}")
+    b.to_str() ?? "{}"
+}
+
+pub fn cmd_ocr(a: Vec<str>, storage: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let view = a.view_of()
+    let limit = u64_flag(view, "--limit", 0u64)
+    let force = has_flag(view, "--force")
+    let as_json = has_flag(view, "--json")
+    let catalog = snapgrid.catalog_load(storage)
+    let n_ocr: u64 = 0
+    let n_failed: u64 = 0
+    let n_skipped: u64 = 0
+    let processed: u64 = 0
+    let i: u64 = 0
+    while i < catalog.items.len() {
+        let m = catalog.items[i]
+        let has_ocr = match m.ocrText {
+            .Some(t) => !t.trim().is_empty(),
+            .None => false,
+        }
+        if !force && has_ocr {
+            n_skipped += 1
+            i += 1
+            continue
+        }
+        if limit > 0 && processed >= limit {
+            i += 1
+            continue
+        }
+        processed += 1
+        let path = snapgrid.media_path_of(storage, m)
+        let text = snapgrid.ocr_text(path)
+        let ok = snapgrid.meta_patch(storage, m.id, ocr_fields(text))
+        if ok { n_ocr += 1 } else { n_failed += 1 }
+        i += 1
+    }
+    if as_json {
+        out("{\"ocr\":${n_ocr},\"failed\":${n_failed},\"skipped\":${n_skipped}}\n")
+    } else {
+        out("ocr ${n_ocr} failed ${n_failed} skipped ${n_skipped}\n")
+    }
+    0u8
+}
+
+pub fn cmd_thumbs(a: Vec<str>, storage: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let view = a.view_of()
+    let limit = u64_flag(view, "--limit", 0u64)
+    let as_json = has_flag(view, "--json")
+    let rep = snapgrid.generate_missing(storage, limit)
+    if as_json {
+        out("{\"generated\":${rep.generated},\"failed\":${rep.failed},\"skipped\":${rep.skipped}}\n")
+    } else {
+        out("generated ${rep.generated} failed ${rep.failed} skipped ${rep.skipped}\n")
+    }
+    0u8
+}
+
+pub fn cmd_dupes(a: Vec<str>, storage: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let as_json = has_flag(a.view_of(), "--json")
+    let groups = snapgrid.find_dupes(storage)
+    if as_json {
+        out("${snapgrid.dupes_json(groups)}\n")
+    } else if groups.len() == 0 {
+        out("no duplicates\n")
+    } else {
+        for i in 0..groups.len() {
+            let g = groups[i]
+            out("${g.wasted_bytes} bytes | ${std.text.join(g.ids, ",")}\n")
+        }
+    }
+    0u8
+}
+
+pub fn cmd_trash(a: Vec<str>, storage: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let view = a.view_of()
+    let sub = if view.len() == 0 { "list".clone() } else { view[0].clone() }
+    let as_json = has_flag(view, "--json")
+    if sub == "list" {
+        let trash = snapgrid.list_trash(storage)
+        if as_json {
+            out("${snapgrid.items_json(storage, trash)}\n")
+        } else {
+            for i in 0..trash.len() {
+                out("${trash[i].id} | ${trash[i].display_title()}\n")
+            }
+        }
+        return 0u8
+    }
+    if sub == "put" {
+        if view.len() < 2 {
+            std.sys.Stdio.eprintln("usage: snapgrid trash put <id>")
+            return 2u8
+        }
+        let id = view[1].clone()
+        if snapgrid.trash_item(storage, id) {
+            out("trashed ${id}\n")
+            0u8
+        } else {
+            std.sys.Stdio.eprintln("not found: ${id}")
+            1u8
+        }
+    } else if sub == "restore" {
+        if view.len() < 2 {
+            std.sys.Stdio.eprintln("usage: snapgrid trash restore <id>")
+            return 2u8
+        }
+        let id = view[1].clone()
+        if snapgrid.restore_item(storage, id) {
+            out("restored ${id}\n")
+            0u8
+        } else {
+            std.sys.Stdio.eprintln("not found in trash: ${id}")
+            1u8
+        }
+    } else if sub == "empty" {
+        let n = snapgrid.empty_trash(storage)
+        if as_json {
+            out("{\"emptied\":${n}}\n")
+        } else {
+            out("emptied ${n}\n")
+        }
+        0u8
+    } else {
+        std.sys.Stdio.eprintln("usage: snapgrid trash list|put <id>|restore <id>|empty")
+        2u8
+    }
+}
+
+pub fn cmd_import(a: Vec<str>, storage: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    let view = a.view_of()
+    let paths: Vec<str> = Vec.new<str>()
+    let space: Option<str> = .None
+    let i: u64 = 0
+    while i < view.len() {
+        let arg = view[i]
+        if arg == "--space" && i + 1 < view.len() {
+            space = .Some(view[i + 1].clone())
+            i += 2
+        } else if arg.starts_with("--") {
+            i += 1
+        } else {
+            paths.push(arg.clone())
+            i += 1
+        }
+    }
+    if paths.len() == 0 {
+        std.sys.Stdio.eprintln("usage: snapgrid import <path>... [--space ID]")
+        return 2u8
+    }
+    let failed: bool = false
+    let p: u64 = 0
+    while p < paths.len() {
+        let path = paths[p]
+        match snapgrid.import_file(storage, path, space.clone()) {
+            .Some(m) => {
+                out("imported ${m.id} -> ${snapgrid.media_path_of(storage, m)}\n")
+            }
+            .None => {
+                std.sys.Stdio.eprintln("failed ${path}")
+                failed = true
+            }
+        }
+        p += 1
+    }
+    if failed { 1u8 } else { 0u8 }
+}
+
+pub fn cmd_export(a: Vec<str>, storage: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let view = a.view_of()
+    let out_path = match opt_value(view, "--out") {
+        .Some(p) => p,
+        .None => "-".clone(),
+    }
+    let catalog = snapgrid.catalog_load(storage)
+    if out_path == "-" {
+        let i: u64 = 0
+        while i < catalog.items.len() {
+            out("${snapgrid.item_json(storage, catalog.items[i], .None)}\n")
+            i += 1
+        }
+        0u8
+    } else {
+        let n = snapgrid.export_jsonl(storage, catalog.items.view_of(), out_path)
+        out("exported ${n} -> ${out_path}\n")
+        0u8
+    }
+}
+
+pub fn cmd_spaces(a: Vec<str>, storage: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let view = a.view_of()
+    let sub = if view.len() == 0 { "list".clone() } else { view[0].clone() }
+    if sub == "list" {
+        let spaces = snapgrid.spaces_load(storage)
+        let cat = snapgrid.catalog_load(storage)
+        out("${snapgrid.spaces_json(cat.items, spaces)}\n")
+        return 0u8
+    }
+    if sub == "add" {
+        if view.len() < 3 {
+            std.sys.Stdio.eprintln("usage: snapgrid spaces add <id> <name>")
+            return 2u8
+        }
+        let id = view[1].clone()
+        let name = join_from(view, 2)
+        let spaces = snapgrid.spaces_load(storage)
+        let found: bool = false
+        let i: u64 = 0
+        while i < spaces.len() {
+            if spaces[i].id == id {
+                spaces[i].name = name.clone()
+                found = true
+            }
+            i += 1
+        }
+        if !found {
+            spaces.push(snapgrid.Space { id: id.clone(), name: name.clone() })
+        }
+        if snapgrid.spaces_save(storage, spaces) {
+            out("saved space ${id}\n")
+            0u8
+        } else {
+            std.sys.Stdio.eprintln("failed to save spaces")
+            1u8
+        }
+    } else if sub == "assign" {
+        if view.len() < 3 {
+            std.sys.Stdio.eprintln("usage: snapgrid spaces assign <spaceId|none> <itemId>...")
+            return 2u8
+        }
+        let target = view[1].clone()
+        let spaces = snapgrid.spaces_load(storage)
+        let clear = target == "none" || target == "-"
+        let exists: bool = clear
+        for i in 0..spaces.len() {
+            if spaces[i].id == target { exists = true }
+        }
+        if !exists {
+            std.sys.Stdio.eprintln("unknown space: ${target} (create it with: snapgrid spaces add <id> <name>)")
+            return 1u8
+        }
+        let cat = snapgrid.catalog_load(storage)
+        let fields = if clear { "{\"spaceId\":null}".clone() } else { "{\"spaceId\":${snapgrid.json_str(target)}}".clone() }
+        let ok_n: u64 = 0
+        let bad_n: u64 = 0
+        let k: u64 = 2
+        while k < view.len() {
+            let item_id = view[k].clone()
+            if snapgrid.find_index(cat.items, item_id) is .None {
+                std.sys.Stdio.eprintln("not found: ${item_id}")
+                bad_n += 1
+            } else if snapgrid.meta_patch(storage, item_id, fields) {
+                ok_n += 1
+            } else {
+                std.sys.Stdio.eprintln("failed to update: ${item_id}")
+                bad_n += 1
+            }
+            k += 1
+        }
+        if bad_n == 0 {
+            out("assigned ${ok_n} item(s) to ${target}\n")
+            0u8
+        } else {
+            out("assigned ${ok_n} item(s) to ${target}, ${bad_n} failed\n")
+            1u8
+        }
+    } else if sub == "rm" {
+        if view.len() < 2 {
+            std.sys.Stdio.eprintln("usage: snapgrid spaces rm <id>")
+            return 2u8
+        }
+        let id = view[1].clone()
+        let spaces = snapgrid.spaces_load(storage)
+        let kept: Vec<snapgrid.Space> = Vec.new<snapgrid.Space>()
+        let removed: bool = false
+        let i: u64 = 0
+        while i < spaces.len() {
+            if spaces[i].id == id {
+                removed = true
+            } else {
+                kept.push(spaces[i].clone())
+            }
+            i += 1
+        }
+        if !removed {
+            std.sys.Stdio.eprintln("not found: ${id}")
+            return 1u8
+        }
+        if snapgrid.spaces_save(storage, kept) {
+            let cleared = clear_space_from_items(storage, id)
+            out("removed space ${id} (cleared ${cleared} item(s))\n")
+            0u8
+        } else {
+            std.sys.Stdio.eprintln("failed to save spaces")
+            1u8
+        }
+    } else {
+        std.sys.Stdio.eprintln("usage: snapgrid spaces list|add <id> <name>|rm <id>|assign <spaceId|none> <itemId>...")
+        2u8
+    }
+}
+
+pub fn cmd_open(a: Vec<str>, storage: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let view = a.view_of()
+    if view.len() < 1 {
+        std.sys.Stdio.eprintln("usage: snapgrid open <id>")
+        return 2u8
+    }
+    let query = view[0].clone()
+    let catalog = snapgrid.catalog_load(storage)
+    match snapgrid.find_index(catalog.items.view_of(), query) {
+        .Some(idx) => {
+            let path = snapgrid.media_path_of(storage, catalog.items[idx])
+            let cmd = std.sys.argv_command(["xdg-open", path.clone()])
+            let _ = try { std.sys.Process.run(cmd)? } catch {
+                _ => {
+                    std.sys.Stdio.eprintln("failed to open: ${path}")
+                    return 1u8
+                }
+            }
+            0u8
+        }
+        .None => {
+            std.sys.Stdio.eprintln("not found: ${query}")
+            1u8
+        }
+    }
+}
+
+pub fn cmd_scan(a: Vec<str>, storage: str) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Process } {
+    let as_json = has_flag(a.view_of(), "--json")
+    let catalog = snapgrid.catalog_load(storage)
+    let total = catalog.items.len()
+    let missing_media: u64 = 0
+    let missing_thumb: u64 = 0
+    let i: u64 = 0
+    while i < total {
+        let m = catalog.items[i]
+        let mp = snapgrid.media_path_of(storage, m)
+        if !exists_ok(mp) { missing_media += 1 }
+        if !snapgrid.has_thumbnail(storage, m.id) { missing_thumb += 1 }
+        i += 1
+    }
+    if as_json {
+        out("{\"total\":${total},\"missingMedia\":${missing_media},\"missingThumb\":${missing_thumb}}\n")
+    } else {
+        out("total ${total}\nmissing media ${missing_media}\nmissing thumbs ${missing_thumb}\n")
+    }
+    0u8
+}

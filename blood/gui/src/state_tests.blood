@@ -1,0 +1,149 @@
+namespace snapgrid.gui
+
+priv fn mk(id: str, title: str, tag: str) -> snapgrid.Meta {
+    snapgrid.Meta {
+        id: id.clone()
+        title: title.clone()
+        createdAt: "2026-01-01T00:00:00.000Z"
+        patterns: [snapgrid.Pattern { name: tag.clone(), confidence: 0.9 }]
+    }
+}
+
+priv fn sample_state() -> State {
+    let items: Vec<snapgrid.Meta> = [
+        mk("img_1", "Dark pricing page", "dark")
+        mk("img_2", "Bright landing", "pricing")
+        mk("img_3", "Dark settings", "dark")
+    ]
+    let s = State {
+        items: items
+        tags: [
+            snapgrid.TagCount { name: "dark", count: 2u64, avg_confidence: .Some(0.9) }
+            snapgrid.TagCount { name: "pricing", count: 1u64, avg_confidence: .Some(0.9) }
+        ]
+    }
+    s.refresh_filter()
+    s
+}
+
+test "empty query lists all items" {
+    let s = sample_state()
+    assert s.filtered.len() == 3u64
+    assert s.filtered.contains(0u64)
+    assert s.filtered.contains(1u64)
+    assert s.filtered.contains(2u64)
+}
+
+test "refresh_filter AND vs OR" {
+    let s = sample_state()
+    s.apply_search("dark pricing", false)
+    assert s.filtered.len() == 1u64
+    assert s.filtered[0] == 0u64
+    s.apply_search("dark pricing", true)
+    assert s.filtered.len() == 3u64
+}
+
+test "active tag filters results" {
+    let s = sample_state()
+    s.active_tag = .Some("dark".clone())
+    s.refresh_filter()
+    assert s.filtered.len() == 2u64
+    assert s.filtered.contains(0u64)
+    assert s.filtered.contains(2u64)
+}
+
+test "toggle_tag flips the active tag and refilters" {
+    let s = sample_state()
+    s.toggle_tag(1u64)
+    match s.active_tag {
+        .Some(t) => assert t == "pricing"
+        .None => assert false
+    }
+    assert s.filtered.len() == 1u64
+    assert s.filtered[0] == 1u64
+    s.toggle_tag(1u64)
+    assert s.active_tag.is_none()
+    assert s.filtered.len() == 3u64
+}
+
+test "move_selection clamps at both bounds" {
+    let s = sample_state()
+    s.move_selection(-5i64)
+    assert s.selected == 0u64
+    s.select_next()
+    assert s.selected == 1u64
+    s.move_selection(50i64)
+    assert s.selected == 2u64
+    s.select_next()
+    assert s.selected == 2u64
+    s.select_prev()
+    assert s.selected == 1u64
+}
+
+test "move_selection on empty results stays at zero" {
+    let s = sample_state()
+    s.apply_search("zzzznomatch", false)
+    assert s.filtered.len() == 0u64
+    s.move_selection(3i64)
+    assert s.selected == 0u64
+    s.open_detail()
+    assert !s.detail_open
+}
+
+test "next_tag cycles through none and every tag" {
+    let s = sample_state()
+    s.next_tag(1i64)
+    match s.active_tag {
+        .Some(t) => assert t == "dark"
+        .None => assert false
+    }
+    s.next_tag(1i64)
+    match s.active_tag {
+        .Some(t) => assert t == "pricing"
+        .None => assert false
+    }
+    s.next_tag(1i64)
+    assert s.active_tag.is_none()
+    s.next_tag(-1i64)
+    match s.active_tag {
+        .Some(t) => assert t == "pricing"
+        .None => assert false
+    }
+    s.next_tag(-2i64)
+    assert s.active_tag.is_none()
+}
+
+test "open and close detail" {
+    let s = sample_state()
+    s.open_detail()
+    assert s.detail_open
+    s.close_detail()
+    assert !s.detail_open
+}
+
+test "apply_msg dispatches selection and detail" {
+    let s = sample_state()
+    s.apply_msg(Msg.SelectNext)
+    assert s.selected == 1u64
+    s.apply_msg(Msg.MoveSelection(10u64))
+    assert s.selected == 2u64
+    s.apply_msg(Msg.OpenDetail)
+    assert s.detail_open
+    s.apply_msg(Msg.CloseDetail)
+    assert !s.detail_open
+    s.apply_msg(Msg.ToggleOrMode)
+    assert s.or_mode
+}
+
+test "selected_id and selected_item follow the filtered order" {
+    let s = sample_state()
+    s.apply_search("dark pricing", false)
+    match s.selected_id() {
+        .Some(id) => assert id == "img_1"
+        .None => assert false
+    }
+    match s.selected_item() {
+        .Some(m) => assert m.title == "Dark pricing page"
+        .None => assert false
+    }
+}

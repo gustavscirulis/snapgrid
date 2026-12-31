@@ -1,0 +1,325 @@
+namespace snapgrid
+
+// Search parity with Node `searchCatalog` in ~/dev/snap-catalog/lib/catalog.mjs.
+// Query tokens are lowercased and split on whitespace; every token must match
+// (AND) unless `opts.or_mode` is set (OR). Matching is substring based over
+// title, pattern names, imageContext, imageSummary, misc (`id type spaceId`),
+// and `ocrText` when present. Per-token score:
+//   occ(title)*10 + occ(patterns)*8 + (exact pattern name 6 + confidence*2 per
+//   matching pattern) + occ(context)*5 + occ(summary)*3 + occ(misc)*1 +
+//   occ(ocrText)*4.
+// Multi-token phrase bonus: title +20, patterns +15, context +10, summary +5.
+// Ties: createdAt desc (string), then id desc. Empty query returns the first
+// `limit` items in catalog order with score 0. `opts.tag` keeps only items with
+// an exact (case-insensitive) pattern name.
+//
+// Extra query operators (removed from the search tokens):
+//   tag:<name>        require a pattern with that exact case-insensitive name
+//                     (may repeat; all required)
+//   -<word>           exclude any item containing <word> in any searched field
+//   type:<image|video> require the item's `type` to equal the value
+//   space:<id|none>   require the item's `spaceId` to equal <id>, or be unset
+//                     for `space:none`
+// Limit is capped at 100.
+
+pub struct SearchOptions {
+    or_mode: bool = false
+    limit: u64 = 20
+    tag: Option<str> = .None
+    space: Option<str> = .None
+}
+
+priv struct Fields {
+    title: str
+    context: str
+    summary: str
+    misc: str
+    ocr: str
+    patterns: Vec<str>
+}
+
+priv fn occ(haystack: str, needle: str) -> u64 {
+    if needle.is_empty() { return 0 }
+    let n: u64 = 0
+    let pos: u64 = 0
+    while pos < haystack.len() {
+        let found = haystack.find_from(needle, pos) catch { NotFound { .. } => std.u64.MAX }
+        if found == std.u64.MAX { break }
+        n += 1
+        pos = found + needle.len()
+    }
+    n
+}
+
+fn is_space_byte(c: u8) -> bool {
+    c == ' ' || c == '\t' || c == '\n' || c == '\r' || c == 11u8 || c == 12u8
+}
+
+priv fn tokenize(q: str) -> Vec<str> {
+    let s = lower_ascii(q)
+    let out: Vec<str> = []
+    let b = std.bytes.Bytes.new()
+    let b = move b
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if is_space_byte(c) {
+            if !b.is_empty() {
+                out.push(b.to_str() ?? "")
+                b.clear()
+            }
+        } else {
+            b.push_byte(c)
+        }
+    }
+    if !b.is_empty() { out.push(b.to_str() ?? "") }
+    out
+}
+
+priv fn fields_of(m: Meta) -> Fields {
+    let title = lower_ascii(m.title)
+    let context = lower_ascii(m.imageContext)
+    let summary = lower_ascii(m.imageSummary)
+    let ocr = match m.ocrText {
+        .Some(t) => lower_ascii(t),
+        .None => "",
+    }
+    let b = std.bytes.Bytes.new()
+    let b = move b
+    if !m.id.is_empty() { b.push_str(m.id) }
+    if !m.r#type.is_empty() {
+        if !b.is_empty() { b.push_byte(' ') }
+        b.push_str(m.r#type)
+    }
+    match m.spaceId {
+        .Some(s) => {
+            if !s.is_empty() {
+                if !b.is_empty() { b.push_byte(' ') }
+                b.push_str(s)
+            }
+        }
+        .None => {}
+    }
+    let misc = lower_ascii(b.to_str() ?? "")
+    let patterns: Vec<str> = Vec.with_capacity(m.patterns.len())
+    for i in 0..m.patterns.len() {
+        patterns.push(lower_ascii(m.patterns[i].name))
+    }
+    Fields { title: title, context: context, summary: summary, misc: misc, ocr: ocr, patterns: patterns }
+}
+
+priv fn has_tag(m: Meta, tag_lower: str) -> bool {
+    for i in 0..m.patterns.len() {
+        if lower_ascii(m.patterns[i].name) == tag_lower { return true }
+    }
+    false
+}
+
+fn space_matches(m: Meta, want_lower: str) -> bool {
+    if want_lower == "none" { return m.spaceId is .None }
+    match m.spaceId {
+        .Some(s) => lower_ascii(s) == want_lower,
+        .None => false,
+    }
+}
+
+pub fn search(items: [Meta], query: str, opts: SearchOptions) -> Vec<Hit> {
+    let limit = if opts.limit > 100 { 100 } else { opts.limit }
+    let tokens = tokenize(query)
+    let search_tokens: Vec<str> = []
+    let tag_filters: Vec<str> = []
+    let excludes: Vec<str> = []
+    let type_filters: Vec<str> = []
+    let space_filters: Vec<str> = []
+    for i in 0..tokens.len() {
+        let t = tokens[i]
+        if t.starts_with("tag:") {
+            let v = t[4..t.len()]
+            if !v.is_empty() { tag_filters.push(v.clone()) }
+        } else if t.starts_with("type:") {
+            let v = t[5..t.len()]
+            if !v.is_empty() { type_filters.push(v.clone()) }
+        } else if t.starts_with("space:") {
+            let v = t[6..t.len()]
+            if !v.is_empty() { space_filters.push(v.clone()) }
+        } else if t.starts_with("-") && t.len() > 1 {
+            let v = t[1..t.len()]
+            excludes.push(v.clone())
+        } else {
+            search_tokens.push(t.clone())
+        }
+    }
+    let phrase = std.text.join(search_tokens, " ")
+    let opt_tag: Option<str> = match opts.tag {
+        .Some(t) => .Some(lower_ascii(t)),
+        .None => .None,
+    }
+    let opt_space: Option<str> = match opts.space {
+        .Some(s) => {
+            let v = lower_ascii(s)
+            if v.is_empty() || v == "all" || v == "any" { .None } else { .Some(v) }
+        },
+        .None => .None,
+    }
+    let results: Vec<Hit> = []
+
+    for i in 0..items.len() {
+        let m = items[i]
+        let f = fields_of(m)
+
+        let keep = true
+        match opt_tag {
+            .Some(tl) => { if !has_tag(m, tl) { keep = false } }
+            .None => {}
+        }
+        match opt_space {
+            .Some(sp) => { if !space_matches(m, sp) { keep = false } }
+            .None => {}
+        }
+        for ti in 0..tag_filters.len() {
+            if !has_tag(m, tag_filters[ti]) { keep = false }
+        }
+        for ti in 0..space_filters.len() {
+            if !space_matches(m, space_filters[ti]) { keep = false }
+        }
+        for ti in 0..type_filters.len() {
+            if lower_ascii(m.r#type) != type_filters[ti] { keep = false }
+        }
+        for ei in 0..excludes.len() {
+            let w = excludes[ei]
+            if occ(f.title, w) > 0 || occ(f.context, w) > 0 || occ(f.summary, w) > 0 || occ(f.misc, w) > 0 || occ(f.ocr, w) > 0 {
+                keep = false
+            }
+            for pi in 0..f.patterns.len() {
+                if occ(f.patterns[pi], w) > 0 { keep = false }
+            }
+        }
+        if !keep { continue }
+
+        if search_tokens.len() == 0 {
+            if results.len() < limit { results.push(Hit { index: i, score: 0.0 }) }
+            continue
+        }
+
+        let matched: u64 = 0
+        let score: f64 = 0.0
+        for ti in 0..search_tokens.len() {
+            let tok = search_tokens[ti]
+            let in_title = occ(f.title, tok)
+            let in_ctx = occ(f.context, tok)
+            let in_sum = occ(f.summary, tok)
+            let in_misc = occ(f.misc, tok)
+            let in_ocr = occ(f.ocr, tok)
+            let in_pat: u64 = 0
+            let pat_bonus: f64 = 0.0
+            for pi in 0..f.patterns.len() {
+                let c = occ(f.patterns[pi], tok)
+                if c > 0 {
+                    in_pat += c
+                    if f.patterns[pi] == tok { pat_bonus += 6.0 }
+                    pat_bonus += m.patterns[pi].confidence * 2.0
+                }
+            }
+            if in_title + in_ctx + in_sum + in_pat + in_misc + in_ocr > 0 { matched += 1 }
+            score += (in_title * 10 + in_pat * 8 + in_ctx * 5 + in_sum * 3 + in_misc * 1 + in_ocr * 4).to_f64() + pat_bonus
+        }
+
+        let qualifies = if opts.or_mode { matched > 0 } else { matched == search_tokens.len() }
+        if !qualifies { continue }
+
+        if search_tokens.len() > 1 {
+            if f.title.contains(phrase) { score += 20.0 }
+            let any_pat = false
+            for pi in 0..f.patterns.len() {
+                if f.patterns[pi].contains(phrase) { any_pat = true }
+            }
+            if any_pat { score += 15.0 }
+            if f.context.contains(phrase) { score += 10.0 }
+            if f.summary.contains(phrase) { score += 5.0 }
+        }
+        results.push(Hit { index: i, score: score })
+    }
+
+    results.sort_by(|a: Hit, b: Hit| -> Ordering {
+        if a.score > b.score { .Less }
+        else if a.score < b.score { .Greater }
+        else {
+            let ma = items[a.index]
+            let mb = items[b.index]
+            let d = std.Ord.cmp(mb.createdAt, ma.createdAt)
+            if d is .Equal { std.Ord.cmp(mb.id, ma.id) } else { d }
+        }
+    })
+    if results.len() > limit { results.slice(0, limit) } else { results }
+}
+
+/// Newest-first catalog order with optional exact tag and space filters.
+/// `space`: `.None` = any space, `.Some("none")` = uncategorized, `.Some(id)` = exact.
+pub fn list_filtered(items: [Meta], tag: Option<str>, space: Option<str>, offset: u64, limit: u64) -> Vec<Hit> {
+    let tag_l: Option<str> = match tag {
+        .Some(t) => .Some(lower_ascii(t)),
+        .None => .None,
+    }
+    let space_l: Option<str> = match space {
+        .Some(s) => {
+            let v = lower_ascii(s)
+            if v.is_empty() || v == "all" || v == "any" { .None } else { .Some(v) }
+        },
+        .None => .None,
+    }
+    let out: Vec<Hit> = []
+    let seen: u64 = 0
+    for i in 0..items.len() {
+        let m = items[i]
+        let ok_tag = match tag_l {
+            .Some(tl) => has_tag(m, tl),
+            .None => true,
+        }
+        if !ok_tag { continue }
+        let ok_space = match space_l {
+            .Some(sl) => space_matches(m, sl),
+            .None => true,
+        }
+        if !ok_space { continue }
+        if seen >= offset && out.len() < limit {
+            out.push(Hit { index: i, score: 0.0 })
+        }
+        seen += 1
+    }
+    out
+}
+
+pub fn count_filtered(items: [Meta], tag: Option<str>, space: Option<str>) -> u64 {
+    let tag_l: Option<str> = match tag {
+        .Some(t) => .Some(lower_ascii(t)),
+        .None => .None,
+    }
+    let space_l: Option<str> = match space {
+        .Some(s) => {
+            let v = lower_ascii(s)
+            if v.is_empty() || v == "all" || v == "any" { .None } else { .Some(v) }
+        },
+        .None => .None,
+    }
+    let n: u64 = 0
+    for i in 0..items.len() {
+        let m = items[i]
+        let ok_tag = match tag_l {
+            .Some(tl) => has_tag(m, tl),
+            .None => true,
+        }
+        let ok_space = match space_l {
+            .Some(sl) => space_matches(m, sl),
+            .None => true,
+        }
+        if ok_tag && ok_space { n += 1 }
+    }
+    n
+}
+
+pub fn list_by_tag(items: [Meta], tag: Option<str>, offset: u64, limit: u64) -> Vec<Hit> {
+    list_filtered(items, tag, .None, offset, limit)
+}
+
+pub fn count_by_tag(items: [Meta], tag: Option<str>) -> u64 {
+    count_filtered(items, tag, .None)
+}

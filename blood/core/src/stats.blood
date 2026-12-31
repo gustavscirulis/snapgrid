@@ -1,0 +1,282 @@
+namespace snapgrid
+
+pub struct TagCount {
+    name: str = ""
+    count: u64 = 0
+    avg_confidence: Option<f64> = .None
+}
+
+priv struct TagAcc {
+    name: str = ""
+    count: u64 = 0
+    sum: f64 = 0.0
+}
+
+priv fn round3(x: f64) -> f64 {
+    std.f64.round(x * 1000.0) / 1000.0
+}
+
+pub fn tag_counts(items: [Meta]) -> Vec<TagCount> {
+    let acc = Vec.new<TagAcc>()
+    let index = Map.new<str, u64>()
+    for i in 0..items.len() {
+        let ps = items[i].patterns
+        for j in 0..ps.len() {
+            let name = ps[j].name.clone()
+            let found = index.lookup(name)
+            if found is .Some(k) {
+                acc[k].count += 1
+                acc[k].sum += ps[j].confidence
+            } else {
+                let k = acc.len()
+                index.insert(move name, k)
+                acc.push(TagAcc { name: ps[j].name.clone(), count: 1, sum: ps[j].confidence })
+            }
+        }
+    }
+    let out = Vec.new<TagCount>()
+    for a in move acc {
+        let avg: Option<f64> = if a.count > 0 { .Some(round3(a.sum / a.count.to_f64())) } else { .None }
+        out.push(TagCount { name: a.name, count: a.count, avg_confidence: avg })
+    }
+    out.sort_by { (a: TagCount, b: TagCount) -> Ordering =>
+        if a.count != b.count { b.count.cmp(a.count) } else { a.name.cmp(b.name) }
+    }
+    out
+}
+
+priv fn stats_opt_str(v: Option<str>) -> str {
+    match v {
+        .Some(x) => json_str(x),
+        .None => "null",
+    }
+}
+
+priv fn avg_json(v: Option<f64>) -> str {
+    match v {
+        .Some(x) => "${x}",
+        .None => "null",
+    }
+}
+
+pub fn tags_json(items: [Meta]) -> str {
+    let cs = tag_counts(items)
+    let out = std.bytes.Bytes.new()
+    let out = move out
+    out.push_str("{\"totalTags\":${cs.len()},\"tags\":[")
+    for i in 0..cs.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"name\":")
+        out.push_str(json_str(cs[i].name))
+        out.push_str(",\"count\":${cs[i].count},\"avgConfidence\":")
+        out.push_str(avg_json(cs[i].avg_confidence))
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+priv struct TypeCount {
+    name: str = ""
+    count: u64 = 0
+}
+
+priv struct SpaceCount {
+    space_id: Option<str> = .None
+    name: Option<str> = .None
+    count: u64 = 0
+}
+
+priv fn space_name_of(spaces: Vec<Space>, id: str) -> Option<str> {
+    for i in 0..spaces.len() {
+        if spaces[i].id == id { return .Some(spaces[i].name.clone()) }
+    }
+    .None
+}
+
+priv fn same_space(a: Option<str>, b: Option<str>) -> bool {
+    match (a, b) {
+        (.Some(x), .Some(y)) => x == y,
+        (.None, .None) => true,
+        _ => false,
+    }
+}
+
+pub fn stats_json(storage: str, items: [Meta], spaces: Vec<Space>) -> str {
+    let total = items.len()
+    let tagged: u64 = 0
+    for i in 0..total {
+        if items[i].patterns.len() > 0 { tagged += 1 }
+    }
+    let distinct = tag_counts(items).len()
+
+    let dates = Vec.new<str>()
+    for i in 0..total {
+        if !items[i].createdAt.is_empty() { dates.push(items[i].createdAt.clone()) }
+    }
+    dates.sort()
+    let earliest: Option<str> = if dates.len() > 0 { .Some(dates[0].clone()) } else { .None }
+    let latest: Option<str> = if dates.len() > 0 { .Some(dates[dates.len() - 1].clone()) } else { .None }
+
+    let types = Vec.new<TypeCount>()
+    for i in 0..total {
+        let t = items[i].r#type.clone()
+        let found: u64 = 0
+        let idx: u64 = 0
+        for k in 0..types.len() {
+            if types[k].name == t {
+                found = 1
+                idx = k
+                break
+            }
+        }
+        if found == 1 {
+            types[idx].count += 1
+        } else {
+            types.push(TypeCount { name: t, count: 1 })
+        }
+    }
+    for _ in 0..types.len() {
+        for j in 0..(types.len() - 1) {
+            if types[j].name > types[j + 1].name { types.swap(j, j + 1) }
+        }
+    }
+
+    let sc = Vec.new<SpaceCount>()
+    for i in 0..total {
+        let sid = items[i].spaceId.clone()
+        let found: u64 = 0
+        let idx: u64 = 0
+        for k in 0..sc.len() {
+            if same_space(sc[k].space_id.clone(), sid.clone()) {
+                found = 1
+                idx = k
+                break
+            }
+        }
+        if found == 1 {
+            sc[idx].count += 1
+        } else {
+            let nm: Option<str> = match sid.clone() {
+                .Some(id) => space_name_of(spaces, id),
+                .None => .None,
+            }
+            sc.push(SpaceCount { space_id: sid, name: nm, count: 1 })
+        }
+    }
+    // Stable sort by count desc (keep first-seen order for ties).
+    let sn = sc.len()
+    for _ in 0..sn {
+        for j in 0..(sn - 1) {
+            if sc[j].count < sc[j + 1].count { sc.swap(j, j + 1) }
+        }
+    }
+
+    let out = std.bytes.Bytes.new()
+    let out = move out
+    out.push_str("{\"storage\":")
+    out.push_str(json_str(storage))
+    out.push_str(",\"total\":${total},\"tagged\":${tagged},\"untagged\":${total - tagged},\"distinctTags\":${distinct}")
+    out.push_str(",\"dateRange\":{\"earliest\":")
+    out.push_str(stats_opt_str(earliest))
+    out.push_str(",\"latest\":")
+    out.push_str(stats_opt_str(latest))
+    out.push_str("},\"byType\":{")
+    for i in 0..types.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(json_str(types[i].name))
+        out.push_str(":${types[i].count}")
+    }
+    out.push_str("},\"spaces\":[")
+    for i in 0..sc.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"spaceId\":")
+        out.push_str(stats_opt_str(sc[i].space_id.clone()))
+        out.push_str(",\"name\":")
+        out.push_str(stats_opt_str(sc[i].name.clone()))
+        out.push_str(",\"count\":${sc[i].count}}")
+    }
+    out.push_str("],\"knownSpaces\":[")
+    for i in 0..spaces.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"id\":")
+        out.push_str(json_str(spaces[i].id))
+        out.push_str(",\"name\":")
+        out.push_str(json_str(spaces[i].name))
+        out.push_byte('}')
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}
+
+pub fn stats_print(storage: str, items: [Meta], spaces: Vec<Space>) -> str {
+    let total = items.len()
+    let tagged: u64 = 0
+    for i in 0..total {
+        if items[i].patterns.len() > 0 { tagged += 1 }
+    }
+    let dates = Vec.new<str>()
+    for i in 0..total {
+        if !items[i].createdAt.is_empty() { dates.push(items[i].createdAt.clone()) }
+    }
+    dates.sort()
+    let out = std.bytes.Bytes.new()
+    let out = move out
+    out.push_str("storage: ${storage}\n")
+    out.push_str("items: ${total} total, ${tagged} tagged, ${total - tagged} untagged\n")
+    if dates.len() > 0 {
+        out.push_str("date range: ${dates[0]} .. ${dates[dates.len() - 1]}\n")
+    } else {
+        out.push_str("date range: (none)\n")
+    }
+    out.push_str("spaces: ${spaces.len()} known\n")
+    let cs = tag_counts(items)
+    out.push_str("tags: ${cs.len()} distinct\n")
+    for i in 0..cs.len() {
+        if i >= 20 { break }
+        out.push_str("  ${cs[i].name}  ${cs[i].count}  ")
+        match cs[i].avg_confidence {
+            .Some(v) => out.push_str("${v}"),
+            .None => out.push_str("-"),
+        }
+        out.push_byte('\n')
+    }
+    out.to_str() ?? ""
+}
+
+/// Space list with item counts (plus the uncategorized count):
+/// {"spaces":[{"id":"..","name":"..","count":N}],"uncategorized":M}
+pub fn spaces_json(items: [Meta], spaces: [Space]) -> str {
+    let counts: Vec<u64> = []
+    let uncat: u64 = 0
+    for i in 0..spaces.len() { counts.push(0) }
+    for i in 0..items.len() {
+        match items[i].spaceId {
+            .Some(s) => {
+                let found: bool = false
+                for k in 0..spaces.len() {
+                    if spaces[k].id == s {
+                        counts[k] += 1
+                        found = true
+                        break
+                    }
+                }
+                if !found { uncat += 0 }
+            },
+            .None => uncat += 1,
+        }
+    }
+    let out = std.bytes.Bytes.new()
+    let out = move out
+    out.push_str("{\"spaces\":[")
+    for i in 0..spaces.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"id\":")
+        out.push_str(json_str(spaces[i].id))
+        out.push_str(",\"name\":")
+        out.push_str(json_str(spaces[i].name))
+        out.push_str(",\"count\":${counts[i]}}")
+    }
+    out.push_str("],\"uncategorized\":${uncat}}")
+    out.to_str() ?? "{\"spaces\":[],\"uncategorized\":0}"
+}

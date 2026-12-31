@@ -1,0 +1,79 @@
+namespace snapgrid
+
+pub const TAGGER_ID: str = "snapgrid-blood@1"
+
+@derive(std.Json, Eq)
+pub struct Pattern { name: str = "", confidence: f64 = 0.0 }
+
+@derive(std.Json)
+pub struct Meta {
+    id: str = ""
+    r#type: str = "image"
+    width: u64 = 0
+    height: u64 = 0
+    createdAt: str = ""
+    title: str = ""
+    filePath: str = ""
+    spaceId: Option<str> = .None
+    imageContext: str = ""
+    imageSummary: str = ""
+    patterns: Vec<Pattern> = []
+    taggedBy: Option<str> = .None
+    taggedAt: Option<str> = .None
+    tagModel: Option<str> = .None
+    tagOcrEngine: Option<str> = .None
+    tagOcrChars: Option<u64> = .None
+    tagDominantColors: Vec<str> = []
+    ocrText: Option<str> = .None
+}
+
+@derive(std.Json, Eq)
+pub struct Space { id: str = "", name: str = "" }
+
+@derive(Copy, Eq)
+pub struct Hit { index: u64, score: f64 }
+
+@derive(std.Json)
+pub struct Catalog {
+    storage: str = ""
+    items: Vec<Meta> = []
+    spaces: Vec<Space> = []
+    errors: Vec<str> = []
+}
+
+pub fn Meta.is_video(m: Meta) -> bool {
+    m.r#type == "video" || m.id.starts_with("vid_")
+}
+
+pub fn Meta.display_title(m: Meta) -> str {
+    if m.title.is_empty() { "(untitled)" } else { m.title.clone() }
+}
+
+/// ASCII-only lowercase copy (bytes above 127 pass through unchanged).
+pub fn lower_ascii(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let b = move b
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'Z' { b.push_byte(c + 32u8) } else { b.push_byte(c) }
+    }
+    b.to_str() ?? ""
+}
+
+/// Locate an item by exact id (a trailing ".json" is stripped) or unique id prefix.
+pub fn find_index(items: [Meta], query: str) -> Option<u64> {
+    let q = if query.ends_with(".json") { query[0..query.len() - 5] } else { query }
+    if q.is_empty() { return .None }
+    for i in 0..items.len() {
+        if items[i].id == q { return .Some(i) }
+    }
+    let found: Option<u64> = .None
+    let hits: u64 = 0
+    for i in 0..items.len() {
+        if items[i].id.starts_with(q) {
+            hits += 1
+            found = .Some(i)
+        }
+    }
+    if hits == 1 { found } else { .None }
+}

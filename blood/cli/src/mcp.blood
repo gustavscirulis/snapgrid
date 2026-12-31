@@ -1,0 +1,288 @@
+namespace snapgrid.cli
+
+// ---------------------------------------------------------------------------
+// JSON helpers
+// ---------------------------------------------------------------------------
+
+priv fn obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v is std.json.Value.Object { keys, values } {
+        for i in 0..keys.len() {
+            if keys.get(i) == key { return .Some(values.get(i).clone()) }
+        }
+    }
+    .None
+}
+
+priv fn str_arg(args: std.json.Value, key: str) -> Option<str> {
+    match obj_get(args, key) {
+        .Some(v) => match v {
+            std.json.Value.Str { value } => .Some(value),
+            _ => .None,
+        },
+        .None => .None,
+    }
+}
+
+priv fn num_arg(args: std.json.Value, key: str) -> Option<u64> {
+    match obj_get(args, key) {
+        .Some(v) => v.as_u64(),
+        .None => .None,
+    }
+}
+
+priv fn resp_result(id_json: str, result_json: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"result\":${result_json}}"
+}
+
+priv fn resp_error(id_json: str, code: i64, msg: str) -> str {
+    "{\"jsonrpc\":\"2.0\",\"id\":${id_json},\"error\":{\"code\":${code},\"message\":${snapgrid.json_str(msg)}}}"
+}
+
+priv fn send_line(s: str) needs { std.sys.Stdio } {
+    let b = std.bytes.Bytes.new()
+    let b = move b
+    b.push_str(s)
+    b.push_byte(10u8)
+    std.sys.Stdio.write_out(b.view_of()) catch { std.sys.IoError { .. } => {} }
+}
+
+priv fn tool_ok(json_text: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let b = move b
+    b.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    b.push_str(snapgrid.json_str(json_text))
+    b.push_str("}],\"structuredContent\":")
+    b.push_str(json_text)
+    b.push_byte('}')
+    b.to_str() ?? "{}"
+}
+
+priv fn tool_err(msg: str) -> str {
+    let b = std.bytes.Bytes.new()
+    let b = move b
+    b.push_str("{\"content\":[{\"type\":\"text\",\"text\":")
+    b.push_str(snapgrid.json_str(msg))
+    b.push_str("}],\"isError\":true}")
+    b.to_str() ?? "{}"
+}
+
+// ---------------------------------------------------------------------------
+// Static MCP payloads
+// ---------------------------------------------------------------------------
+
+priv fn tools_list_json() -> str {
+    r#"{"tools":[
+{"name":"search_catalog","description":"Search the screenshot catalog by text query.","inputSchema":{"type":"object","properties":{"query":{"type":"string","description":"Search words"},"limit":{"type":"integer","minimum":1,"maximum":100,"default":10}},"required":["query"]}},
+{"name":"get_item","description":"Get one catalog item by exact id or unique id prefix.","inputSchema":{"type":"object","properties":{"id":{"type":"string","description":"Item id"}},"required":["id"]}},
+{"name":"list_tags","description":"List pattern tags with counts and average confidence.","inputSchema":{"type":"object","properties":{}}},
+{"name":"stats","description":"Get catalog statistics.","inputSchema":{"type":"object","properties":{}}},
+{"name":"list_items","description":"List recent items, optionally filtered by tag.","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":200,"default":50},"offset":{"type":"integer","minimum":0,"default":0},"tag":{"type":"string","description":"Optional exact tag name"}}}}
+]}"#
+}
+
+// ---------------------------------------------------------------------------
+// Tool implementations
+// ---------------------------------------------------------------------------
+
+priv fn tool_search(storage: str, args: std.json.Value) -> str needs { std.sys.Fs } {
+    let query = match str_arg(args, "query") {
+        .Some(q) => q,
+        .None => return tool_err("query is required"),
+    }
+    let limit = match num_arg(args, "limit") {
+        .Some(n) => n,
+        .None => 10u64,
+    }
+    let limit = if limit > 100u64 { 100u64 } else { limit }
+    let cat = snapgrid.catalog_load(storage)
+    let opts = snapgrid.SearchOptions { or_mode: false, limit: limit, tag: .None }
+    let hits = snapgrid.search(cat.items, query, opts)
+    let text = snapgrid.search_json(storage, query, cat.items, hits)
+    tool_ok(text)
+}
+
+priv fn tool_get_item(storage: str, args: std.json.Value) -> str needs { std.sys.Fs } {
+    let id = match str_arg(args, "id") {
+        .Some(x) => x,
+        .None => return tool_err("id is required"),
+    }
+    let cat = snapgrid.catalog_load(storage)
+    match snapgrid.find_index(cat.items, id) {
+        .Some(idx) => tool_ok(snapgrid.item_json(storage, cat.items[idx], .None)),
+        .None => tool_err("not found: ${id}"),
+    }
+}
+
+priv fn tool_list_tags(storage: str, args: std.json.Value) -> str needs { std.sys.Fs } {
+    let cat = snapgrid.catalog_load(storage)
+    tool_ok(snapgrid.tags_json(cat.items))
+}
+
+priv fn tool_stats(storage: str, args: std.json.Value) -> str needs { std.sys.Fs } {
+    let cat = snapgrid.catalog_load(storage)
+    tool_ok(snapgrid.stats_json(storage, cat.items, cat.spaces))
+}
+
+priv fn tool_list_items(storage: str, args: std.json.Value) -> str needs { std.sys.Fs } {
+    let limit = match num_arg(args, "limit") {
+        .Some(n) => n,
+        .None => 50u64,
+    }
+    let limit = if limit > 200u64 { 200u64 } else { limit }
+    let offset = match num_arg(args, "offset") {
+        .Some(n) => n,
+        .None => 0u64,
+    }
+    let tag = str_arg(args, "tag")
+    let cat = snapgrid.catalog_load(storage)
+    let hits = snapgrid.list_by_tag(cat.items, tag, offset, limit)
+    let out = std.bytes.Bytes.new()
+    let out = move out
+    out.push_str("{\"count\":${hits.len()},\"items\":[")
+    for k in 0..hits.len() {
+        if k > 0 { out.push_byte(',') }
+        out.push_str(snapgrid.item_json(storage, cat.items[hits[k].index], .None))
+    }
+    out.push_str("],\"offset\":${offset},\"limit\":${limit},\"tag\":")
+    match tag {
+        .Some(t) => out.push_str(snapgrid.json_str(t)),
+        .None => out.push_str("null"),
+    }
+    out.push_byte('}')
+    tool_ok(out.to_str() ?? "{}")
+}
+
+priv fn call_tool(storage: str, params: std.json.Value) -> Option<str> needs { std.sys.Fs } {
+    let name = match str_arg(params, "name") {
+        .Some(n) => n,
+        .None => return .None,
+    }
+    let args = match obj_get(params, "arguments") {
+        .Some(v) => v,
+        .None => std.json.Value.Null,
+    }
+    if name == "search_catalog" { return .Some(tool_search(storage, args)) }
+    if name == "get_item" { return .Some(tool_get_item(storage, args)) }
+    if name == "list_tags" { return .Some(tool_list_tags(storage, args)) }
+    if name == "stats" { return .Some(tool_stats(storage, args)) }
+    if name == "list_items" { return .Some(tool_list_items(storage, args)) }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Request dispatch
+// ---------------------------------------------------------------------------
+
+priv fn handle_request(storage: str, req: std.json.Value) needs { std.sys.Fs, std.sys.Stdio } {
+    if !(req is std.json.Value.Object { .. }) {
+        send_line(resp_error("null", -32600i64, "invalid request"))
+        return
+    }
+    let method = match str_arg(req, "method") {
+        .Some(m) => m,
+        .None => {
+            send_line(resp_error("null", -32600i64, "invalid request"))
+            return
+        }
+    }
+    if method.starts_with("notifications/") { return }
+    let id_json = match obj_get(req, "id") {
+        .Some(v) => std.json.Value.encode(v),
+        .None => return,
+    }
+
+    if method == "initialize" {
+        let params = match obj_get(req, "params") {
+            .Some(v) => v,
+            .None => std.json.Value.Null,
+        }
+        let pv = match str_arg(params, "protocolVersion") {
+            .Some(v) => v,
+            .None => "",
+        }
+        let chosen = if pv == "2024-11-05" || pv == "2025-03-26" || pv == "2025-06-18" { pv } else { "2025-06-18" }
+        let result = "{\"protocolVersion\":${snapgrid.json_str(chosen)},\"capabilities\":{\"tools\":{}},\"serverInfo\":{\"name\":\"snap-catalog\",\"version\":\"0.1.0\"}}"
+        send_line(resp_result(id_json, result))
+        return
+    }
+    if method == "ping" {
+        send_line(resp_result(id_json, "{}"))
+        return
+    }
+    if method == "tools/list" {
+        send_line(resp_result(id_json, tools_list_json()))
+        return
+    }
+    if method == "tools/call" {
+        let params = match obj_get(req, "params") {
+            .Some(v) => v,
+            .None => std.json.Value.Null,
+        }
+        match call_tool(storage, params) {
+            .Some(result) => send_line(resp_result(id_json, result)),
+            .None => {
+                let name = str_arg(params, "name") ?? ""
+                let msg = if name.is_empty() { "missing tool name" } else { "unknown tool: ${name}" }
+                send_line(resp_error(id_json, -32602i64, msg))
+            }
+        }
+        return
+    }
+    if method == "resources/list" {
+        send_line(resp_result(id_json, "{\"resources\":[]}"))
+        return
+    }
+    if method == "prompts/list" {
+        send_line(resp_result(id_json, "{\"prompts\":[]}"))
+        return
+    }
+    send_line(resp_error(id_json, -32601i64, "method not found: ${method}"))
+}
+
+priv fn process_line(storage: str, raw: str) needs { std.sys.Fs, std.sys.Stdio } {
+    let line = raw.trim()
+    if line.is_empty() { return }
+    let parsed: Option<std.json.Value> = try { .Some(std.json.Value.parse(line)?) } catch { std.json.Bad { .. } => .None }
+    match parsed {
+        .Some(req) => handle_request(storage, req),
+        .None => send_line(resp_error("null", -32700i64, "parse error")),
+    }
+}
+
+priv fn find_newline(b: std.bytes.Bytes) -> Option<u64> {
+    let v = b.view_of()
+    for i in 0..v.len() {
+        if v[i] == 10u8 { return .Some(i) }
+    }
+    .None
+}
+
+// ---------------------------------------------------------------------------
+// Entry point
+// ---------------------------------------------------------------------------
+
+pub fn serve_stdio(storage: str) -> u8 needs { std.sys.Fs, std.sys.Stdio } {
+    let buf = std.bytes.Bytes.new()
+    let buf = move buf
+    loop {
+        let n: u64 = std.sys.Stdio.read_in_max(mut buf, 65536) catch { _ => 0u64 }
+        if n == 0 {
+            if buf.len() > 0 {
+                let tail = buf.to_str() catch { std.Malformed { .. } => "" }
+                process_line(storage, tail)
+            }
+            break
+        }
+        while true {
+            match find_newline(buf) {
+                .Some(pos) => {
+                    let line = buf.to_str_range(0, pos) catch { std.Malformed { .. } => "" }
+                    buf.consume(pos + 1)
+                    process_line(storage, line)
+                }
+                .None => break,
+            }
+        }
+    }
+    0u8
+}

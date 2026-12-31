@@ -1,0 +1,96 @@
+namespace snapgrid
+
+test "parse_model_content valid clamps and normalizes" {
+    let raw = r#"{"title":"  Example Shot  ","imageContext":"ctx","imageSummary":"sum","patterns":[{"name":"Dark Mode","confidence":0.876},{"name":"UI_Type","confidence":1.5}]}"#
+    let r = parse_model_content(raw) ?? { assert false; TagResult {} }
+    assert r.title == "Example Shot"
+    assert r.imageContext == "ctx"
+    assert r.imageSummary == "sum"
+    assert r.patterns.len() == 2
+    assert r.patterns[0].name == "dark-mode"
+    assert r.patterns[0].confidence == 0.88
+    assert r.patterns[1].name == "ui-type"
+    assert r.patterns[1].confidence == 1.0
+}
+
+test "parse_model_content garbage is none" {
+    assert parse_model_content("not json at all").is_none()
+    assert parse_model_content("[1,2,3]").is_none()
+}
+
+test "parse_model_content missing title default and clamps" {
+    let raw = r#"{"imageContext":"c"}"#
+    let r = parse_model_content(raw) ?? { assert false; TagResult {} }
+    assert r.title == "Untitled screenshot"
+    assert r.patterns.len() == 0
+
+    let big = std.bytes.Bytes.new()
+    let big = move big
+    for i in 0..100 { big.push_byte('a') }
+    let title = big.to_str() ?? ""
+    let ctx = std.bytes.Bytes.new()
+    let ctx = move ctx
+    for i in 0..300 { ctx.push_byte('b') }
+    let ctx_s = ctx.to_str() ?? ""
+    let sum = std.bytes.Bytes.new()
+    let sum = move sum
+    for i in 0..700 { sum.push_byte('c') }
+    let sum_s = sum.to_str() ?? ""
+    let json = "{\"title\":\"${title}\",\"imageContext\":\"${ctx_s}\",\"imageSummary\":\"${sum_s}\"}"
+    let r2 = parse_model_content(json) ?? { assert false; TagResult {} }
+    assert r2.title.len() == 80
+    assert r2.imageContext.len() == 240
+    assert r2.imageSummary.len() == 600
+}
+
+test "parse_model_content caps patterns at 8" {
+    let out = std.bytes.Bytes.new()
+    let out = move out
+    out.push_str("{\"title\":\"T\",\"patterns\":[")
+    for i in 0..10 {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"name\":\"Tag ${i}\",\"confidence\":0.5}")
+    }
+    out.push_str("]}")
+    let raw = out.to_str() ?? ""
+    let r = parse_model_content(raw) ?? { assert false; TagResult {} }
+    assert r.patterns.len() == 8
+    assert r.patterns[0].name == "tag-0"
+    assert r.patterns[7].name == "tag-7"
+}
+
+test "build_prompt contains ocr and strict json words" {
+    let m = Meta { id: "img_1", width: 10, height: 20, createdAt: "2025-01-01T00:00:00.000Z", filePath: "/tmp/a.png", title: "Old" }
+    let p = build_prompt(m, "HELLO OCR 123", ["#ffffff", "#000000"])
+    assert p.contains("HELLO OCR 123")
+    assert p.contains("STRICT JSON")
+    assert p.contains("10x20")
+    assert p.contains("#ffffff")
+    assert p.contains("Old")
+    let p2 = build_prompt(m, "", [])
+    assert p2.contains("(no readable text detected)")
+    assert p2.contains("unknown")
+}
+
+test "tag_catalog dry_run skips without network" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let base = "/tmp/snapgrid-tag-test-${std.sys.Process.pid()}"
+        let _ = try {
+            std.sys.Fs.remove_tree(base)?
+            true
+        } catch { _ => false }
+        std.sys.Fs.make_dir_all("${base}/metadata")?
+        std.sys.Fs.make_dir_all("${base}/images")?
+        let meta = r#"{"id":"img_1","type":"image","width":1,"height":1,"createdAt":"2025-01-01T00:00:00.000Z","title":"T","filePath":"","patterns":[]}"#
+        std.sys.Fs.write_atomic("${base}/metadata/img_1.json", meta)?
+        std.sys.Fs.write_atomic("${base}/images/img_1.png", "x")?
+        let rep = tag_catalog(base, "", TagOptions { dry_run: true, limit: 1 })
+        assert rep.tagged == 0
+        assert rep.skipped >= 1
+        assert rep.failed == 0
+        let _ = try {
+            std.sys.Fs.remove_tree(base)?
+            true
+        } catch { _ => false }
+    }
+}

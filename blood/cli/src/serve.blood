@@ -1,0 +1,462 @@
+namespace snapgrid.cli
+
+priv fn pct_decode(s: str) -> str {
+    let out = std.bytes.Bytes.with_capacity(s.len())
+    let out = move out
+    let n = s.len()
+    let i: u64 = 0
+    while i < n {
+        let c = s.byte(i)
+        if c == '+' {
+            out.push_byte(' ')
+            i += 1
+        } else if c == '%' && i + 2 < n {
+            let h1 = hex_val(s.byte(i + 1))
+            let h2 = hex_val(s.byte(i + 2))
+            if h1 >= 0 && h2 >= 0 {
+                out.push_byte((h1 * 16 + h2).to_u8())
+                i += 3
+            } else {
+                out.push_byte(c)
+                i += 1
+            }
+        } else {
+            out.push_byte(c)
+            i += 1
+        }
+    }
+    out.to_str() ?? ""
+}
+
+priv fn hex_val(c: u8) -> i64 {
+    if c >= '0' && c <= '9' { return (c - 48u8).to_i64() }
+    if c >= 'a' && c <= 'f' { return (c - 97u8).to_i64() + 10 }
+    if c >= 'A' && c <= 'F' { return (c - 65u8).to_i64() + 10 }
+    -1i64
+}
+
+priv fn query_param(q: str, key: str) -> Option<str> {
+    let n = q.len()
+    let i: u64 = 0
+    while i < n {
+        let start = i
+        while i < n && q.byte(i) != '&' { i += 1 }
+        let end = i
+        if i < n { i += 1 }
+        let eq: u64 = end
+        let j = start
+        while j < end {
+            if q.byte(j) == '=' {
+                eq = j
+                break
+            }
+            j += 1
+        }
+        let k = q[start..eq]
+        if k == key {
+            if eq < end {
+                return .Some(pct_decode(q[eq + 1..end]))
+            }
+            return .Some("")
+        }
+    }
+    .None
+}
+
+priv fn q_u64(q: str, key: str, fallback: u64) -> u64 {
+    match query_param(q, key) {
+        .Some(v) => {
+            let t = v.trim()
+            if t.is_empty() { return fallback }
+            let n: u64 = 0
+            for i in 0..t.len() {
+                let c = t.byte(i)
+                if c < '0' || c > '9' { return fallback }
+                n = n * 10 + (c - 48u8).to_u64()
+            }
+            n
+        },
+        .None => fallback,
+    }
+}
+
+priv fn valid_id(id: str) -> bool {
+    if id.is_empty() { return false }
+    if id == "." || id == ".." { return false }
+    for i in 0..id.len() {
+        let c = id.byte(i)
+        let ok = (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z')
+            || (c >= '0' && c <= '9') || c == '_' || c == '.' || c == '-'
+        if !ok { return false }
+    }
+    true
+}
+
+priv fn read_bytes(path: str) -> Option<Vec<u8>> needs { std.sys.Fs } {
+    try {
+        .Some(std.sys.Fs.read(path)?)
+    } catch {
+        _ => .None
+    }
+}
+
+priv fn json_response(body: str) -> http.Response {
+    http.Response.text(200u16, body.clone()).with_content_type("application/json")
+}
+
+priv fn not_found_json() -> http.Response {
+    http.Response.text(404u16, "{\"error\":\"not found\"}").with_content_type("application/json")
+}
+
+priv fn list_response(base: str, q: str) -> http.Response needs { std.sys.Fs } {
+    let limit = q_u64(q, "limit", 50u64)
+    let offset = q_u64(q, "offset", 0u64)
+    let tag: Option<str> = match query_param(q, "tag") {
+        .Some(t) => if t.is_empty() { .None } else { .Some(t) },
+        .None => .None,
+    }
+    let space: Option<str> = match query_param(q, "space") {
+        .Some(t) => if t.is_empty() { .None } else { .Some(t) },
+        .None => .None,
+    }
+    let cat = snapgrid.catalog_load(base)
+    let hits = snapgrid.list_filtered(cat.items, tag, space, offset, limit)
+    let out = std.bytes.Bytes.new()
+    let out = move out
+    out.push_str("{\"count\":${hits.len()},\"items\":[")
+    for k in 0..hits.len() {
+        if k > 0 { out.push_byte(',') }
+        out.push_str(snapgrid.item_json(base, cat.items[hits[k].index], .None))
+    }
+    out.push_str("],\"offset\":${offset},\"limit\":${limit},\"tag\":")
+    match tag {
+        .Some(t) => out.push_str(snapgrid.json_str(t)),
+        .None => out.push_str("null"),
+    }
+    out.push_str(",\"space\":")
+    match space {
+        .Some(sp) => out.push_str(snapgrid.json_str(sp)),
+        .None => out.push_str("null"),
+    }
+    out.push_byte('}')
+    json_response(out.to_str() ?? "{}")
+}
+
+priv fn search_response(base: str, q: str) -> http.Response needs { std.sys.Fs } {
+    let query = match query_param(q, "q") {
+        .Some(v) => v,
+        .None => "",
+    }
+    let limit = q_u64(q, "limit", 20u64)
+    let or_mode = match query_param(q, "or") {
+        .Some(v) => v == "1" || v == "true",
+        .None => false,
+    }
+    let tag: Option<str> = match query_param(q, "tag") {
+        .Some(t) => if t.is_empty() { .None } else { .Some(t) },
+        .None => .None,
+    }
+    let space: Option<str> = match query_param(q, "space") {
+        .Some(t) => if t.is_empty() { .None } else { .Some(t) },
+        .None => .None,
+    }
+    let cat = snapgrid.catalog_load(base)
+    let opts = snapgrid.SearchOptions { or_mode: or_mode, limit: limit, tag: tag, space: space }
+    let hits = snapgrid.search(cat.items, query, opts)
+    json_response(snapgrid.search_json(base, query, cat.items, hits))
+}
+
+priv fn item_response(base: str, id: str) -> http.Response needs { std.sys.Fs } {
+    if !valid_id(id) { return not_found_json() }
+    let cat = snapgrid.catalog_load(base)
+    match snapgrid.find_index(cat.items, id) {
+        .Some(i) => json_response(snapgrid.item_json(base, cat.items[i], .None)),
+        .None => not_found_json(),
+    }
+}
+
+priv fn thumb_response(base: str, id: str) -> http.Response needs { std.sys.Fs } {
+    if !valid_id(id) { return not_found_json() }
+    let path = "${base}/thumbnails/${id}.jpg"
+    match read_bytes(path) {
+        .Some(data) => http.Response.bytes(200u16, move data).with_content_type("image/jpeg"),
+        .None => not_found_json(),
+    }
+}
+
+/// Parses `bytes=start-end` (both optional forms supported) into an inclusive byte range.
+priv fn parse_byte_range(h: str, total: u64) -> Option<(u64, u64)> {
+    let v = h.trim()
+    if !v.starts_with("bytes=") { return .None }
+    let spec = v[6..v.len()]
+    let dash: i64 = -1
+    for i in 0..spec.len() {
+        if spec.byte(i) == '-' { dash = i.to_i64(); break }
+    }
+    if dash < 0 { return .None }
+    let d = dash.to_u64()
+    let a = spec[0..d]
+    let b = spec[d + 1..spec.len()]
+    let has_a = a.len() > 0
+    let has_b = b.len() > 0
+    if !has_a && !has_b { return .None }
+    if !has_a {
+        let suf = std.num.parse_u64(b) ?? 0
+        if suf == 0 || total == 0 { return .None }
+        let start = if suf >= total { 0 } else { total - suf }
+        return .Some((start, total - 1))
+    }
+    let start = std.num.parse_u64(a) ?? total
+    if start >= total { return .None }
+    let mut_end = total - 1
+    if has_b {
+        let e = std.num.parse_u64(b) ?? (total - 1)
+        if e < total { mut_end = e }
+    }
+    if mut_end < start { return .None }
+    .Some((start, mut_end))
+}
+
+priv fn image_response(base: str, id: str, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    if !valid_id(id) { return not_found_json() }
+    let cat = snapgrid.catalog_load(base)
+    match snapgrid.find_index(cat.items, id) {
+        .Some(i) => {
+            let m = cat.items[i]
+            let path = snapgrid.media_path_of(base, m)
+            match read_bytes(path) {
+                .Some(data) => {
+                    let ct = if m.is_video() { "video/mp4" } else { "image/png" }
+                    let total = data.len()
+                    if !m.is_video() {
+                        return http.Response.bytes(200u16, move data).with_content_type(ct)
+                    }
+                    let range_h = match req.header("range") {
+                        .Some(h) => h,
+                        .None => "".clone(),
+                    }
+                    match parse_byte_range(range_h, total) {
+                        .Some(r) => {
+                            let start = r.0
+                            let end = r.1
+                            let len = end - start + 1
+                            let part = data[start..end + 1].to_vec()
+                            let resp = http.Response.bytes(206u16, move part).with_content_type(ct)
+                            resp
+                                .with_header("Accept-Ranges", "bytes")
+                                .with_header("Content-Range", "bytes ${start}-${end}/${total}")
+                        },
+                        .None => http.Response.bytes(200u16, move data)
+                            .with_content_type(ct)
+                            .with_header("Accept-Ranges", "bytes"),
+                    }
+                },
+                .None => not_found_json(),
+            }
+        },
+        .None => not_found_json(),
+    }
+}
+
+
+priv fn bad_request_json() -> http.Response {
+    http.Response.text(400u16, "{\"error\":\"bad request\"}").with_content_type("application/json")
+}
+
+priv fn post_guard(req: http.Request) -> bool {
+    match req.header("x-snapgrid") {
+        .Some(v) => v == "1",
+        .None => false,
+    }
+}
+
+priv fn body_field(req: http.Request, key: str) -> Option<str> {
+    let raw = std.bytes.to_str(req.body_bytes()) ?? ""
+    let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return .None }
+    if v is std.json.Value.Object { keys, values } {
+        for i in 0..std.buf.len(keys) {
+            if std.buf.get(keys, i) == key {
+                let fv = std.buf.get(values, i)
+                if fv is std.json.Value.Str { value } { return .Some(value.clone()) }
+                return .None
+            }
+        }
+    }
+    .None
+}
+
+priv fn spaces_response(base: str) -> http.Response needs { std.sys.Fs } {
+    let cat = snapgrid.catalog_load(base)
+    json_response(snapgrid.spaces_json(cat.items, cat.spaces))
+}
+
+priv fn create_space_response(base: str, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    if !post_guard(req) { return bad_request_json() }
+    let name = match body_field(req, "name") {
+        .Some(n) => n,
+        .None => return bad_request_json(),
+    }
+    match snapgrid.space_create(base, name) {
+        .Some(sp) => json_response("{\"id\":${snapgrid.json_str(sp.id)},\"name\":${snapgrid.json_str(sp.name)}}"),
+        .None => bad_request_json(),
+    }
+}
+
+priv fn delete_space_response(base: str, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    if !post_guard(req) { return bad_request_json() }
+    let id = match body_field(req, "id") {
+        .Some(v) => v,
+        .None => return bad_request_json(),
+    }
+    if snapgrid.space_delete(base, id) {
+        json_response("{\"ok\":true}")
+    } else {
+        not_found_json()
+    }
+}
+
+priv fn set_item_space_response(base: str, id: str, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    if !post_guard(req) { return bad_request_json() }
+    if !valid_id(id) { return not_found_json() }
+    let raw = std.bytes.to_str(req.body_bytes()) ?? ""
+    let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return bad_request_json() }
+    let target: Option<str> = .None
+    let have: bool = false
+    if v is std.json.Value.Object { keys, values } {
+        for i in 0..std.buf.len(keys) {
+            if std.buf.get(keys, i) == "spaceId" {
+                let fv = std.buf.get(values, i)
+                if fv is std.json.Value.Str { value } {
+                    target = .Some(value.clone())
+                    have = true
+                } else if fv is std.json.Value.Null { have = true }
+                break
+            }
+        }
+    }
+    if !have { return bad_request_json() }
+    let cat = snapgrid.catalog_load(base)
+    if snapgrid.find_index(cat.items, id) is .None { return not_found_json() }
+    let ok = snapgrid.item_set_space(base, id, target)
+    if ok {
+        json_response("{\"ok\":true}")
+    } else {
+        bad_request_json()
+    }
+}
+
+priv fn trash_column_response(base: str, id: str, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    if !post_guard(req) { return bad_request_json() }
+    if !valid_id(id) { return bad_request_json() }
+    let cat = snapgrid.catalog_load(base)
+    if snapgrid.find_index(cat.items, id) is .None { return not_found_json() }
+    if snapgrid.trash_item(base, id) {
+        json_response("{\"ok\":true}")
+    } else {
+        not_found_json()
+    }
+}
+
+priv fn restore_column_response(base: str, id: str, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    if !post_guard(req) { return bad_request_json() }
+    if !valid_id(id) { return bad_request_json() }
+    if snapgrid.restore_item(base, id) {
+        json_response("{\"ok\":true}")
+    } else {
+        not_found_json()
+    }
+}
+
+priv fn trash_list_response(base: str) -> http.Response needs { std.sys.Fs } {
+    let items = snapgrid.list_trash(base)
+    json_response(snapgrid.items_json(base, items))
+}
+
+priv fn trash_empty_response(base: str, req: http.Request) -> http.Response needs { std.sys.Fs } {
+    if !post_guard(req) { return bad_request_json() }
+    let n = snapgrid.empty_trash(base)
+    json_response("{\"ok\":true,\"removed\":${n}}")
+}
+
+priv layer ServeApp(base: str): http.App needs { std.sys.Fs } {
+    fn routes(mut b: http.RouterBuilder) fails { http.RouteConflict } {
+        b.add(http.Method.Get, "/", 0u32)?
+        b.add(http.Method.Get, "/api/search", 1u32)?
+        b.add(http.Method.Get, "/api/list", 2u32)?
+        b.add(http.Method.Get, "/api/item/{id}", 3u32)?
+        b.add(http.Method.Get, "/api/tags", 4u32)?
+        b.add(http.Method.Get, "/api/stats", 5u32)?
+        b.add(http.Method.Get, "/api/thumb/{id}", 6u32)?
+        b.add(http.Method.Get, "/api/image/{id}", 7u32)?
+        b.add(http.Method.Get, "/api/spaces", 8u32)?
+        b.add(http.Method.Post, "/api/spaces", 9u32)?
+        b.add(http.Method.Post, "/api/spaces/delete", 10u32)?
+        b.add(http.Method.Post, "/api/item/{id}/space", 11u32)?
+        b.add(http.Method.Post, "/api/item/{id}/trash", 12u32)?
+        b.add(http.Method.Post, "/api/item/{id}/restore", 13u32)?
+        b.add(http.Method.Get, "/api/trash", 14u32)?
+        b.add(http.Method.Post, "/api/trash/empty", 15u32)?
+    }
+
+    fn handle(mut req: http.Request) -> http.Response {
+        if http.unmatched_response(req) is .Some(res) { return res }
+        let q = std.bytes.to_str(req.query()) ?? ""
+        let rid = req.route_id()
+        if rid == 0u32 {
+            let html = index_html()
+            return http.Response.text(200u16, move html).with_content_type("text/html; charset=utf-8")
+        } else if rid == 1u32 {
+            return search_response(base, q)
+        } else if rid == 2u32 {
+            return list_response(base, q)
+        } else if rid == 3u32 {
+            return item_response(base, req.param(0u64) ?? "")
+        } else if rid == 4u32 {
+            let cat = snapgrid.catalog_load(base)
+            return json_response(snapgrid.tags_json(cat.items))
+        } else if rid == 5u32 {
+            let cat = snapgrid.catalog_load(base)
+            return json_response(snapgrid.stats_json(base, cat.items, cat.spaces))
+        } else if rid == 6u32 {
+            return thumb_response(base, req.param(0u64) ?? "")
+        } else if rid == 7u32 {
+            return image_response(base, req.param(0u64) ?? "", req)
+        } else if rid == 8u32 {
+            return spaces_response(base)
+        } else if rid == 9u32 {
+            return create_space_response(base, req)
+        } else if rid == 10u32 {
+            return delete_space_response(base, req)
+        } else if rid == 11u32 {
+            return set_item_space_response(base, req.param(0u64) ?? "", req)
+        } else if rid == 12u32 {
+            return trash_column_response(base, req.param(0u64) ?? "", req)
+        } else if rid == 13u32 {
+            return restore_column_response(base, req.param(0u64) ?? "", req)
+        } else if rid == 14u32 {
+            return trash_list_response(base)
+        } else if rid == 15u32 {
+            return trash_empty_response(base, req)
+        }
+        http.Response.status(404u16)
+    }
+}
+
+pub fn serve_http(storage: str, port: u16) -> u8 needs { std.sys.Fs, std.sys.Stdio, std.sys.Net, std.sys.Poll, std.sys.Clock } {
+    std.sys.Stdio.eprintln("snapgrid serve http://127.0.0.1:${port}/")
+    provide { ServeApp(storage.clone()) } {
+        try {
+            http.serve(port)?
+            0u8
+        } catch {
+            std.sys.IoError { kind, path } => {
+                std.sys.Stdio.eprintln("serve: io error ${std.sys.io(kind, path)}")
+                1u8
+            },
+            _ => {
+                std.sys.Stdio.eprintln("serve: route conflict")
+                1u8
+            },
+        }
+    }
+}

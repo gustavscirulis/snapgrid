@@ -1,0 +1,360 @@
+namespace snapgrid
+
+/// Storage directory: `SNAP_STORAGE` env else `$HOME/.config/SnapGrid/storage`.
+/// No trailing slash.
+pub fn storage_resolve() -> str needs { std.sys.Env } {
+    let raw = match std.sys.Env.var("SNAP_STORAGE") {
+        .Some(v) => if v.trim().is_empty() { "" } else { v },
+        .None => "",
+    }
+    let base = if raw.is_empty() {
+        match std.sys.Env.var("HOME") {
+            .Some(h) => "${h.trim()}/.config/SnapGrid/storage",
+            .None => ".config/SnapGrid/storage",
+        }
+    } else {
+        raw
+    }
+    strip_trailing_slashes(base)
+}
+
+priv fn strip_trailing_slashes(s: str) -> str {
+    let end = s.len()
+    let out = end
+    while out > 1 && s.byte(out - 1) == '/' {
+        out -= 1
+    }
+    if out == end { s } else { s[0..out].clone() }
+}
+
+pub fn meta_path(dir: str, id: str) -> str { "${dir}/metadata/${id}.json" }
+
+pub fn media_path(dir: str, id: str, is_video: bool) -> str {
+    let ext = if is_video { ".mp4" } else { ".png" }
+    "${dir}/images/${id}${ext}"
+}
+
+pub fn thumb_path(dir: str, id: str) -> str { "${dir}/thumbnails/${id}.jpg" }
+
+priv fn strip_json_suffix(id: str) -> str {
+    if id.ends_with(".json") { id[0..id.len() - 5].clone() } else { id.clone() }
+}
+
+pub fn meta_read(dir: str, id: str) -> Meta needs { std.sys.Fs } fails { std.sys.IoError, std.json.Bad, NotFound } {
+    let stem = strip_json_suffix(id)
+    let p = meta_path(dir, stem)
+    if !(std.sys.Fs.exists(p) ?? false) { fail std.NotFound {} }
+    let raw = std.sys.Fs.read_text(p) catch {
+        std.Malformed { .. } => fail std.NotFound {}
+        _ => ?
+    }
+    let m = std.json.decode<Meta>(raw)?
+    if m.id.is_empty() {
+        return Meta { id: stem.clone(), ..m }
+    }
+    m
+}
+
+pub fn meta_write(dir: str, m: Meta) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all("${dir}/metadata") catch { std.sys.IoError { .. } => return false }
+    let text = std.json.encode(m)
+    let bytes = std.bytes.of_str(text)
+    std.sys.Fs.write_atomic(meta_path(dir, m.id), bytes) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+/// Merge top-level keys of the JSON object `fields_json` into the existing
+/// metadata file, preserving unknown keys. Atomic write; false on any error.
+pub fn meta_patch(dir: str, id: str, fields_json: str) -> bool needs { std.sys.Fs } {
+    let stem = strip_json_suffix(id)
+    let p = meta_path(dir, stem)
+    if !(std.sys.Fs.exists(p) ?? false) { return false }
+    let text = std.sys.Fs.read_text(p) catch { std.sys.IoError { .. } | std.Malformed { .. } => return false }
+    let existing = std.json.Value.parse(text) catch { std.json.Bad { .. } => return false }
+    let patch = std.json.Value.parse(fields_json) catch { std.json.Bad { .. } => return false }
+    let std.json.Value.Object { keys: bkeys, values: bvals } = existing else { return false }
+    let std.json.Value.Object { keys: fkeys, values: fvals } = patch else { return false }
+    for i in 0..std.buf.len(fkeys) {
+        let k = std.buf.get(fkeys, i).clone()
+        let v = std.buf.get(fvals, i).clone()
+        let hit: Option<u64> = find_key(bkeys, k)
+        if hit is .Some(j) {
+            std.buf.set(mut bvals, j, move v)
+        } else {
+            std.buf.push(mut bkeys, move k)
+            std.buf.push(mut bvals, move v)
+        }
+    }
+    let merged = std.json.Value.Object { keys: bkeys, values: bvals }
+    let encoded = std.json.encode(merged)
+    let bytes = std.bytes.of_str(encoded)
+    std.sys.Fs.write_atomic(p, bytes) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+priv fn find_key(keys: buf<str>, k: str) -> Option<u64> {
+    for i in 0..std.buf.len(keys) {
+        if std.buf.get(keys, i) == k { return .Some(i) }
+    }
+    .None
+}
+
+pub fn catalog_load(dir: str) -> Catalog needs { std.sys.Fs } {
+    let spaces = spaces_load(dir)
+    let meta_dir = "${dir}/metadata"
+    let items: Vec<Meta> = []
+    let errors: Vec<str> = []
+    if !(std.sys.Fs.exists(meta_dir) ?? false) {
+        return Catalog { storage: dir.clone(), items, spaces, errors }
+    }
+    let entries = std.sys.Fs.list(meta_dir) catch {
+        std.sys.IoError { .. } => {
+            errors.push("${meta_dir}: cannot list")
+            return Catalog { storage: dir.clone(), items, spaces, errors }
+        }
+    }
+    let names: Vec<str> = []
+    for e in entries {
+        if e.name.ends_with(".json") { names.push(e.name.clone()) }
+    }
+    names.sort()
+    for name in names {
+        let full = "${meta_dir}/${name}"
+        let raw = std.sys.Fs.read_text(full) catch {
+            std.sys.IoError { .. } | std.Malformed { .. } => {
+                errors.push("${full}: unreadable")
+                continue
+            }
+        }
+        let parsed = std.json.decode<Meta>(raw) catch {
+            std.json.Bad { .. } => {
+                errors.push("${full}: corrupt json")
+                continue
+            }
+        }
+        let stem = strip_json_suffix(name)
+        let m = if parsed.id.is_empty() { Meta { id: stem, ..parsed } } else { parsed }
+        items.push(move m)
+    }
+    items.sort_by { a, b =>
+        if a.createdAt > b.createdAt {
+            Ordering.Less
+        } else if a.createdAt < b.createdAt {
+            Ordering.Greater
+        } else if a.id > b.id {
+            Ordering.Less
+        } else if a.id < b.id {
+            Ordering.Greater
+        } else {
+            Ordering.Equal
+        }
+    }
+    Catalog { storage: dir.clone(), items, spaces, errors }
+}
+
+priv fn val_str(v: std.json.Value) -> Option<str> {
+    match v {
+        std.json.Value.Str { value } => .Some(value.clone())
+        _ => Option.None,
+    }
+}
+
+priv fn obj_get(v: std.json.Value, key: str) -> Option<std.json.Value> {
+    if v is std.json.Value.Object { keys, values } {
+        for i in 0..std.buf.len(keys) {
+            if std.buf.get(keys, i) == key {
+                return .Some(std.buf.get(values, i).clone())
+            }
+        }
+    }
+    .None
+}
+
+priv fn space_from_item(v: std.json.Value) -> Option<Space> {
+    if v is std.json.Value.Str { value } {
+        return .Some(Space { id: value.clone(), name: value.clone() })
+    }
+    if !(v is std.json.Value.Object { .. }) { return Option.None }
+    let opt_id: Option<str> = match obj_get(v, "id") {
+        .Some(x) => val_str(x),
+        .None => Option.None,
+    }
+    let opt_id2: Option<str> = match opt_id {
+        .Some(s) => if s.is_empty() { Option.None } else { .Some(s) },
+        .None => match obj_get(v, "spaceId") {
+            .Some(x) => val_str(x),
+            .None => Option.None,
+        },
+    }
+    let opt_id3: Option<str> = match opt_id2 {
+        .Some(s) => if s.is_empty() { Option.None } else { .Some(s) },
+        .None => match obj_get(v, "name") {
+            .Some(x) => val_str(x),
+            .None => Option.None,
+        },
+    }
+    let id = match opt_id3 { .Some(s) => s, .None => return Option.None }
+    let name = match obj_get(v, "name") {
+        .Some(x) => match val_str(x) { .Some(s) => if s.is_empty() { id.clone() } else { s }, .None => id.clone() },
+        .None => id.clone(),
+    }
+    .Some(Space { id, name })
+}
+
+priv fn spaces_from_list(v: std.json.Value) -> Vec<Space> {
+    let out: Vec<Space> = []
+    if v is std.json.Value.List { items } {
+        for i in 0..std.buf.len(items) {
+            let item = std.buf.get(items, i)
+            if space_from_item(item) is .Some(s) { out.push(move s) }
+        }
+    }
+    out
+}
+
+priv fn spaces_from_value(v: std.json.Value) -> Vec<Space> {
+    if v is std.json.Value.List { .. } { return spaces_from_list(v) }
+    if v is std.json.Value.Object { keys, values } {
+        // {spaces: [...]} form
+        if obj_get(v, "spaces") is .Some(inner) {
+            if inner is std.json.Value.List { .. } { return spaces_from_list(inner) }
+        }
+        // {id: name} or {id: {name}} map form
+        let out: Vec<Space> = []
+        for i in 0..std.buf.len(keys) {
+            let id = std.buf.get(keys, i).clone()
+            let val = std.buf.get(values, i).clone()
+            let name = match val_str(val.clone()) {
+                .Some(s) => s,
+                .None => match obj_get(val, "name") {
+                    .Some(x) => match val_str(x) { .Some(s) => s, .None => id.clone() },
+                    .None => id.clone(),
+                },
+            }
+            out.push(Space { id, name })
+        }
+        return out
+    }
+    []
+}
+
+pub fn spaces_load(dir: str) -> Vec<Space> needs { std.sys.Fs } {
+    let p = "${dir}/spaces.json"
+    if !(std.sys.Fs.exists(p) ?? false) { return [] }
+    let raw = std.sys.Fs.read_text(p) catch { std.sys.IoError { .. } | std.Malformed { .. } => return [] }
+    let v = std.json.Value.parse(raw) catch { std.json.Bad { .. } => return [] }
+    spaces_from_value(v)
+}
+
+pub fn spaces_save(dir: str, spaces: Vec<Space>) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.make_dir_all(dir) catch { std.sys.IoError { .. } => return false }
+    let out = std.bytes.Bytes.new()
+    let out = move out
+    out.push_byte('[')
+    for i in 0..spaces.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"id\":")
+        out.push_str(std.json.encode(spaces[i].id))
+        out.push_str(",\"name\":")
+        out.push_str(std.json.encode(spaces[i].name))
+        out.push_byte('}')
+    }
+    out.push_byte(']')
+    let text = out.to_str() ?? "[]"
+    std.sys.Fs.write_atomic("${dir}/spaces.json", std.bytes.of_str(text)) catch { std.sys.IoError { .. } => return false }
+    true
+}
+
+/// Lowercase ASCII slug for space ids: a-z0-9, single '-', max 32 chars, never empty.
+pub fn slugify(name: str) -> str {
+    let s = lower_ascii(name)
+    let b = std.bytes.Bytes.new()
+    let b = move b
+    let dash = false
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if ok {
+            if b.len() >= 32u64 { break }
+            b.push_byte(c)
+            dash = false
+        } else if b.len() > 0u64 && b.len() < 32u64 && !dash {
+            b.push_byte('-')
+            dash = true
+        }
+    }
+    let txt = b.to_str() ?? ""
+    let end = txt.len()
+    while end > 0u64 && txt.byte(end - 1) == '-' { end -= 1 }
+    if end == 0u64 { return "space".clone() }
+    txt[0..end].clone()
+}
+
+/// Create a space from a display name; id is a unique slug. None on empty name or save failure.
+pub fn space_create(dir: str, name: str) -> Option<Space> needs { std.sys.Fs } {
+    let nm = name.trim()
+    if nm.is_empty() { return Option.None }
+    let spaces = spaces_load(dir)
+    let base = slugify(nm)
+    let id = base.clone()
+    let n: u64 = 1
+    let done: bool = false
+    while !done {
+        let exists: bool = false
+        for i in 0..spaces.len() {
+            if spaces[i].id == id { exists = true }
+        }
+        if exists {
+            n += 1
+            id = "${base}-${n}"
+        } else {
+            done = true
+        }
+    }
+    let sp = Space { id: id.clone(), name: nm.clone() }
+    spaces.push(sp.clone())
+    if !spaces_save(dir, spaces) { return Option.None }
+    Option.Some(sp)
+}
+
+/// Remove a space and clear its `spaceId` from every item. False if the space did not exist.
+pub fn space_delete(dir: str, space_id: str) -> bool needs { std.sys.Fs } {
+    let spaces = spaces_load(dir)
+    let kept: Vec<Space> = Vec.new<Space>()
+    let removed: bool = false
+    for i in 0..spaces.len() {
+        if spaces[i].id == space_id { removed = true } else { kept.push(spaces[i].clone()) }
+    }
+    if !removed { return false }
+    if !spaces_save(dir, kept) { return false }
+    let cat = catalog_load(dir)
+    for i in 0..cat.items.len() {
+        let m = cat.items[i]
+        match m.spaceId {
+            .Some(s) => {
+                if s == space_id { let _ = meta_patch(dir, m.id, "{\"spaceId\":null}") }
+            },
+            .None => {}
+        }
+    }
+    true
+}
+
+/// Point one item at `space` (must exist) or clear it with `.None`.
+pub fn item_set_space(dir: str, item_id: str, space: Option<str>) -> bool needs { std.sys.Fs } {
+    let stem = strip_json_suffix(item_id)
+    let p = meta_path(dir, stem)
+    if !(std.sys.Fs.exists(p) ?? false) { return false }
+    match space {
+        .Some(sid) => {
+            let spaces = spaces_load(dir)
+            let exists: bool = false
+            for i in 0..spaces.len() {
+                if spaces[i].id == sid { exists = true }
+            }
+            if !exists { return false }
+            meta_patch(dir, stem, "{\"spaceId\":${json_str(sid)}}")
+        },
+        .None => meta_patch(dir, stem, "{\"spaceId\":null}"),
+    }
+}

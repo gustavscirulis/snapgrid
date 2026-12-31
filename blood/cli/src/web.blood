@@ -1,0 +1,798 @@
+namespace snapgrid.cli
+
+pub fn index_html() -> str {
+    r#"<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>SnapGrid</title>
+<style>
+:root{color-scheme:dark}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0;height:100%;background:#0f1115;color:#e6e8ee;font:14px/1.4 system-ui,-apple-system,Segoe UI,Roboto,sans-serif}
+#app{display:flex;min-height:100%}
+#side{width:230px;flex:0 0 230px;background:#10141c;border-right:1px solid #232a38;display:flex;flex-direction:column;position:sticky;top:0;height:100vh;overflow-y:auto}
+.brand{padding:14px 16px 10px;font-weight:700;font-size:16px;letter-spacing:.02em}
+.brand small{display:block;font-weight:400;color:#7f8aa0;font-size:11px}
+#nav{padding:4px 8px;flex:1}
+.nav-h{font-size:11px;text-transform:uppercase;letter-spacing:.06em;color:#7f8aa0;padding:12px 8px 4px}
+.nav-item{display:flex;align-items:center;gap:6px;width:100%;padding:7px 9px;border-radius:8px;border:0;background:transparent;color:#c7cfdd;font-size:13px;cursor:pointer;text-align:left}
+.nav-item:hover{background:#1a2030;color:#fff}
+.nav-item.on{background:#22365f;color:#fff;font-weight:600}
+.nav-item .nm{flex:1;min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.nav-item .ct{color:#7f8aa0;font-size:11px}
+.nav-item.on .ct{color:#bcd2ff}
+.nav-item .xdel{border:0;background:transparent;color:#6b7488;cursor:pointer;font-size:13px;padding:0 2px;line-height:1;visibility:hidden}
+.nav-item:hover .xdel{visibility:visible}
+.nav-item .xdel:hover{color:#ff8080}
+.side-foot{padding:10px 12px;border-top:1px solid #1c2230;display:flex;gap:5px}
+.side-foot input{flex:1;min-width:0;padding:7px 8px;border-radius:8px;border:1px solid #2c3445;background:#0d1016;color:#e6e8ee;font-size:12px;outline:none}
+.side-foot input:focus{border-color:#4b8bf5}
+.side-foot button{flex:0 0 auto;padding:7px 10px;border-radius:8px;border:1px dashed #33405a;background:transparent;color:#7fb0ff;cursor:pointer;font-size:13px}
+.side-foot button:hover{border-color:#4b8bf5;color:#fff}
+#main{flex:1;min-width:0;display:flex;flex-direction:column}
+#bar{position:sticky;top:0;z-index:20;display:flex;gap:10px;align-items:center;padding:10px 16px;background:#141821;border-bottom:1px solid #232a38}
+#q{flex:1;min-width:120px;max-width:520px;padding:8px 10px;border-radius:8px;border:1px solid #2c3445;background:#0d1016;color:#e6e8ee;font-size:15px;outline:none}
+#q:focus{border-color:#4b8bf5;box-shadow:0 0 0 2px rgba(75,139,245,.25)}
+.chk{display:flex;gap:6px;align-items:center;color:#aab3c5;white-space:nowrap;cursor:pointer;user-select:none}
+.count{color:#8b94a7;font-size:12px;margin-left:auto;white-space:nowrap}
+.crumb{display:flex;align-items:center;gap:8px;padding:10px 16px 0;font-size:17px;font-weight:600}
+.crumb .sub{font-size:12px;color:#7f8aa0;font-weight:400}
+.tags{display:flex;flex-wrap:wrap;gap:6px;padding:8px 16px;border-bottom:1px solid #1c2230;background:#11151d}
+.chip{padding:3px 9px;border-radius:999px;border:1px solid #2c3445;background:#1a2030;color:#b9c2d4;font-size:12px;cursor:pointer;white-space:nowrap}
+.chip:hover{border-color:#4b8bf5;color:#fff}
+.chip.on{background:#2f5fd0;border-color:#4b8bf5;color:#fff}
+.grid{display:grid;grid-template-columns:repeat(auto-fill,minmax(170px,1fr));gap:8px;padding:12px 16px}
+.card{position:relative;background:#161b26;border:1px solid #232a38;border-radius:8px;overflow:hidden;cursor:pointer;display:flex;flex-direction:column;min-width:0}
+.card:hover{border-color:#4b8bf5}
+.card.sel{border-color:#ffb84d;box-shadow:0 0 0 2px rgba(255,184,77,.35)}
+.thumb{width:100%;aspect-ratio:16/10;background:#0b0e14;display:block;object-fit:cover}
+.thumb.err{visibility:hidden}
+.cap{padding:5px 7px;font-size:12px;color:#c7cfdd;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.badge{position:absolute;top:5px;left:5px;background:rgba(0,0,0,.72);color:#ffd48a;font-size:10px;padding:1px 5px;border-radius:4px;letter-spacing:.04em}
+.card-tools{position:absolute;top:4px;right:4px;display:flex;gap:4px;opacity:0;transition:opacity .1s}
+.card:hover .card-tools,.card:focus-within .card-tools{opacity:1}
+.tool{border:1px solid #3a4560;background:rgba(12,16,24,.88);color:#dfe5f2;border-radius:6px;font-size:11px;padding:3px 6px;cursor:pointer;line-height:1.1;white-space:nowrap}
+.tool:hover{border-color:#ff8080;color:#ffb3b3}
+.tool.space:hover{border-color:#7fb0ff;color:#fff}
+.empty{padding:40px 16px;color:#8b94a7;text-align:center}
+.hidden{display:none !important}
+.trashbar{display:flex;align-items:center;gap:10px;padding:0 16px 8px;border-bottom:1px solid #1c2230}
+.trashbar button{padding:6px 11px;border-radius:8px;border:1px solid #6b2b2b;background:#2a1618;color:#ffb3b3;cursor:pointer;font-size:12px}
+.trashbar button:hover{border-color:#ff8080;color:#fff}
+.trashbar button:disabled{opacity:.45;cursor:default}
+.trash-list{padding:8px 16px;display:flex;flex-direction:column;gap:6px}
+.trash-row{display:flex;align-items:center;gap:10px;padding:8px 10px;border:1px solid #232a38;background:#161b26;border-radius:8px}
+.trash-row .t{flex:1;min-width:0}
+.trash-row .t .tt{font-size:13px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.trash-row .t .tm{font-size:11px;color:#7f8aa0}
+.trash-row button{padding:5px 10px;border-radius:7px;border:1px solid #33405a;background:#1c2434;color:#dfe5f2;cursor:pointer;font-size:12px}
+.trash-row button:hover{border-color:#7fb0ff;color:#fff}
+.modal{position:fixed;inset:0;z-index:50;display:flex;align-items:center;justify-content:center;padding:20px}
+.backdrop{position:absolute;inset:0;background:rgba(0,0,0,.72)}
+.panel{position:relative;z-index:1;display:flex;flex-direction:column;max-width:min(1100px,96vw);max-height:92vh;width:100%;background:#141821;border:1px solid #2c3445;border-radius:12px;overflow:hidden}
+.x{position:absolute;top:8px;right:8px;z-index:2;width:32px;height:32px;border-radius:8px;border:1px solid #2c3445;background:#1a2030;color:#e6e8ee;font-size:18px;line-height:1;cursor:pointer}
+.media{background:#080a0e;display:flex;align-items:center;justify-content:center;min-height:140px;max-height:58vh;overflow:auto}
+.media img{max-width:100%;max-height:58vh;display:block}
+.media video.video{max-width:100%;max-height:58vh;display:block;background:#000}
+.media a{color:#7fb0ff;padding:24px}
+.body{padding:14px 16px 18px;overflow:auto}
+.body h2{margin:0 0 8px;font-size:17px;word-break:break-word}
+.actions{display:flex;gap:8px;flex-wrap:wrap;margin:8px 0 10px}
+.actions button{padding:6px 11px;border-radius:8px;border:1px solid #2c3445;background:#1c2434;color:#e6e8ee;cursor:pointer;font-size:13px}
+.actions button:hover{border-color:#4b8bf5}
+.actions button.danger{border-color:#6b2b2b;background:#2a1618;color:#ffb3b3}
+.actions button.danger:hover{border-color:#ff8080;color:#fff}
+.actions button.good{border-color:#2f6b3a;background:#16281b;color:#a8e6b5}
+.actions button.good:hover{border-color:#58d06f;color:#fff}
+.field{margin:6px 0;font-size:13px;color:#c7cfdd;white-space:pre-wrap;word-break:break-word}
+.field .k{color:#7f8aa0;font-size:11px;text-transform:uppercase;letter-spacing:.05em;display:block}
+.pats{display:flex;flex-wrap:wrap;gap:5px;margin-top:3px}
+.pat{background:#1d2a44;border:1px solid #2f4166;border-radius:6px;padding:2px 7px;font-size:12px;color:#bcd2ff}
+.muted{color:#7f8aa0}
+#toast{position:fixed;left:50%;bottom:22px;transform:translateX(-50%);z-index:80;background:#2a3448;color:#e6e8ee;border:1px solid #4b8bf5;border-radius:8px;padding:8px 14px;font-size:13px;opacity:0;transition:opacity .15s;pointer-events:none;max-width:80vw}
+#toast.show{opacity:1}
+select#m-space{padding:6px 8px;border-radius:8px;border:1px solid #2c3445;background:#0d1016;color:#e6e8ee;font-size:13px;min-width:200px}
+@media (max-width:760px){
+  #app{flex-direction:column}
+  #side{width:100%;flex:0 0 auto;height:auto;position:static;border-right:0;border-bottom:1px solid #232a38}
+  #nav{display:flex;gap:4px;overflow-x:auto;padding:4px 8px}
+  .nav-h{display:none}
+  .nav-item{width:auto;flex:0 0 auto}
+  .side-foot{border-top:0;padding:4px 12px 10px}
+}
+</style>
+</head>
+<body>
+<div id="app">
+  <aside id="side">
+    <div class="brand">SnapGrid<small>design inspiration catalog</small></div>
+    <nav id="nav" aria-label="Collections"></nav>
+    <div class="side-foot"><input id="new-space-name" placeholder="New space name" autocomplete="off" spellcheck="false"><button id="new-space" type="button" title="Create space">+</button></div>
+  </aside>
+  <div id="main">
+    <header id="bar">
+      <input id="q" type="search" placeholder="Search… ( / )" autocomplete="off" spellcheck="false">
+      <label class="chk"><input id="or" type="checkbox"> match any word</label>
+      <span id="count" class="count"></span>
+    </header>
+    <div id="crumb" class="crumb"></div>
+    <div id="tags" class="tags"></div>
+    <div id="trashbar" class="trashbar hidden"><button id="empty-trash" type="button">Empty trash</button><span class="muted" id="trash-note"></span></div>
+    <main id="grid" class="grid"></main>
+    <div id="trashlist" class="trash-list hidden"></div>
+  </div>
+</div>
+<div id="toast" role="status" aria-live="polite"></div>
+<div id="modal" class="modal hidden" role="dialog" aria-modal="true" aria-label="Item detail">
+  <div class="backdrop" id="backdrop"></div>
+  <div class="panel">
+    <button id="close" class="x" aria-label="Close">×</button>
+    <div id="media" class="media"></div>
+    <div class="body">
+      <h2 id="m-title"></h2>
+      <div class="actions">
+        <button id="copy" type="button">Copy path</button>
+        <button id="open" type="button">Open original</button>
+        <button id="m-unsave" type="button" class="good hidden">Remove from this space</button>
+        <button id="m-trash" type="button" class="danger">Move to Trash</button>
+      </div>
+      <div class="field" id="m-summary-wrap"><span class="k">Summary</span><span id="m-summary"></span></div>
+      <div class="field" id="m-context-wrap"><span class="k">Context</span><span id="m-context"></span></div>
+      <div class="field"><span class="k">Patterns</span><div id="m-patterns" class="pats"></div></div>
+      <div class="field"><span class="k">Space</span><select id="m-space"></select></div>
+      <div class="field"><span class="k">Meta</span><span id="m-meta"></span></div>
+    </div>
+  </div>
+</div>
+<script>
+(function () {
+  'use strict';
+  var $ = function (id) { return document.getElementById(id); };
+  var qEl = $('q'), orEl = $('or'), countEl = $('count'), gridEl = $('grid'), tagsEl = $('tags');
+  var navEl = $('nav'), crumbEl = $('crumb');
+  var trashbarEl = $('trashbar'), trashlistEl = $('trashlist'), emptyTrashEl = $('empty-trash'), trashNoteEl = $('trash-note');
+  var spaceSel = $('m-space');
+  var modalEl = $('modal'), mediaEl = $('media'), titleEl = $('m-title'), summaryEl = $('m-summary');
+  var summaryWrap = $('m-summary-wrap'), contextEl = $('m-context'), contextWrap = $('m-context-wrap');
+  var patternsEl = $('m-patterns'), metaEl = $('m-meta'), copyEl = $('copy'), openEl = $('open');
+  var unsaveEl = $('m-unsave'), trashEl = $('m-trash');
+  var items = [], cardEls = [], selected = -1, current = null, query = '', anyWord = false;
+  var activeTag = '', activeSpace = '', view = 'browse', loadSeq = 0, timer = 0, spaceNames = {};
+  var spaces = [], uncategorized = 0, trashItems = [];
+  var toastTimer = 0;
+  function toast(msg) {
+    var el = $('toast');
+    el.textContent = msg;
+    el.classList.add('show');
+    clearTimeout(toastTimer);
+    toastTimer = setTimeout(function () { el.classList.remove('show'); }, 2400);
+  }
+
+  function isVideo(it) {
+    return it.type === 'video' || (typeof it.id === 'string' && it.id.indexOf('vid_') === 0);
+  }
+  function mediaUrl(it) { return '/api/image/' + encodeURIComponent(it.id); }
+  function imagePathOf(it) { return it.imagePath || it.filePath || ''; }
+  function spaceTitle() {
+    if (activeSpace === 'none') return 'Uncategorized';
+    if (activeSpace) return spaceNames[activeSpace] || activeSpace;
+    return 'All Designs';
+  }
+
+  function getJson(url) {
+    return fetch(url).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    });
+  }
+
+  function postJson(url, body) {
+    return fetch(url, {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json', 'X-SnapGrid': '1' },
+      body: JSON.stringify(body)
+    }).then(function (r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    });
+  }
+
+  function renderCrumb(extra) {
+    crumbEl.textContent = '';
+    var t = document.createElement('span');
+    t.textContent = view === 'trash' ? 'Trash' : spaceTitle();
+    crumbEl.appendChild(t);
+    var s = document.createElement('span');
+    s.className = 'sub';
+    s.textContent = extra || '';
+    crumbEl.appendChild(s);
+  }
+
+  function renderNav() {
+    navEl.textContent = '';
+    var all = document.createElement('button');
+    all.type = 'button';
+    all.className = 'nav-item' + (view === 'browse' && activeSpace === '' ? ' on' : '');
+    all.innerHTML = '';
+    var an = document.createElement('span');
+    an.className = 'nm'; an.textContent = 'All Designs';
+    var ac = document.createElement('span');
+    ac.className = 'ct'; ac.textContent = String(spaceTotal());
+    all.appendChild(an); all.appendChild(ac);
+    all.addEventListener('click', function () { switchView('', 'browse'); });
+    navEl.appendChild(all);
+
+    var h = document.createElement('div');
+    h.className = 'nav-h';
+    h.textContent = 'Spaces';
+    navEl.appendChild(h);
+
+    spaces.forEach(function (s) {
+      var row = document.createElement('button');
+      row.type = 'button';
+      row.className = 'nav-item' + (view === 'browse' && activeSpace === s.id ? ' on' : '');
+      var nm = document.createElement('span');
+      nm.className = 'nm'; nm.textContent = s.name || s.id;
+      var ct = document.createElement('span');
+      ct.className = 'ct'; ct.textContent = String(s.count || 0);
+      var x = document.createElement('span');
+      x.className = 'xdel'; x.textContent = '×'; x.title = 'Delete space';
+      x.addEventListener('click', function (e) { e.stopPropagation(); deleteSpace(s.id); });
+      row.appendChild(nm); row.appendChild(ct); row.appendChild(x);
+      row.addEventListener('click', function () { switchView(s.id, 'browse'); });
+      navEl.appendChild(row);
+    });
+
+    if (uncategorized > 0) {
+      var un = document.createElement('button');
+      un.type = 'button';
+      un.className = 'nav-item' + (view === 'browse' && activeSpace === 'none' ? ' on' : '');
+      var unn = document.createElement('span');
+      unn.className = 'nm'; unn.textContent = 'Uncategorized';
+      var unc = document.createElement('span');
+      unc.className = 'ct'; unc.textContent = String(uncategorized);
+      un.appendChild(unn); un.appendChild(unc);
+      un.addEventListener('click', function () { switchView('none', 'browse'); });
+      navEl.appendChild(un);
+    }
+
+    var th = document.createElement('div');
+    th.className = 'nav-h';
+    th.textContent = 'Other';
+    navEl.appendChild(th);
+
+    var tr = document.createElement('button');
+    tr.type = 'button';
+    tr.className = 'nav-item' + (view === 'trash' ? ' on' : '');
+    var trn = document.createElement('span');
+    trn.className = 'nm'; trn.textContent = 'Trash';
+    var trc = document.createElement('span');
+    trc.className = 'ct'; trc.textContent = String(trashCount);
+    tr.appendChild(trn); tr.appendChild(trc);
+    tr.addEventListener('click', function () { switchView('', 'trash'); });
+    navEl.appendChild(tr);
+  }
+
+  var trashCount = 0;
+
+  function switchView(space, v) {
+    if (v === 'trash') {
+      view = 'trash';
+      activeSpace = '';
+    } else {
+      if (view === 'browse' && space === activeSpace && space !== '') {
+        activeSpace = '';
+      } else {
+        activeSpace = space;
+      }
+      view = 'browse';
+    }
+    activeTag = '';
+    syncChips();
+    renderNav();
+    renderCrumb('');
+    tagsEl.classList.toggle('hidden', view === 'trash');
+    if (view === 'trash') {
+      loadTrash();
+    } else {
+      trashbarEl.classList.add('hidden');
+      trashlistEl.classList.add('hidden');
+      gridEl.classList.remove('hidden');
+      load();
+    }
+  }
+
+  function render() {
+    gridEl.textContent = '';
+    cardEls = [];
+    selected = -1;
+    if (!items.length) {
+      var em = document.createElement('div');
+      em.className = 'empty';
+      em.textContent = query.trim() ? 'No items match this search.' : 'No items here.';
+      gridEl.appendChild(em);
+      return;
+    }
+    var frag = document.createDocumentFragment();
+    items.forEach(function (it, i) {
+      var card = document.createElement('div');
+      card.className = 'card';
+      card.tabIndex = 0;
+      var img = document.createElement('img');
+      img.className = 'thumb';
+      img.loading = 'lazy';
+      img.alt = '';
+      img.src = '/api/thumb/' + encodeURIComponent(it.id);
+      img.addEventListener('error', function () { img.classList.add('err'); });
+      card.appendChild(img);
+      if (isVideo(it)) {
+        var b = document.createElement('span');
+        b.className = 'badge';
+        b.textContent = 'VIDEO';
+        card.appendChild(b);
+      }
+      var tools = document.createElement('div');
+      tools.className = 'card-tools';
+      if (activeSpace && activeSpace !== 'none') {
+        var rb = document.createElement('button');
+        rb.type = 'button';
+        rb.className = 'tool space';
+        rb.textContent = 'Remove';
+        rb.title = 'Remove from ' + spaceTitle();
+        rb.addEventListener('click', function (e) {
+          e.stopPropagation();
+          setItemSpace(it, null);
+        });
+        tools.appendChild(rb);
+      }
+      var db = document.createElement('button');
+      db.type = 'button';
+      db.className = 'tool';
+      db.textContent = 'Trash';
+      db.title = 'Move to Trash';
+      db.addEventListener('click', function (e) {
+        e.stopPropagation();
+        trashItem(it);
+      });
+      tools.appendChild(db);
+      card.appendChild(tools);
+      var cap = document.createElement('div');
+      cap.className = 'cap';
+      cap.textContent = it.title ? it.title : '(untitled)';
+      card.appendChild(cap);
+      card.addEventListener('click', function () { openModal(it); });
+      frag.appendChild(card);
+      cardEls.push(card);
+    });
+    gridEl.appendChild(frag);
+  }
+
+  function load() {
+    if (view === 'trash') return;
+    var seq = ++loadSeq;
+    var q = query.trim();
+    var url;
+    if (q) {
+      url = '/api/search?q=' + encodeURIComponent(q) + '&limit=200' + (anyWord ? '&or=1' : '');
+    } else {
+      url = '/api/list?limit=500';
+    }
+    if (activeTag) url += (url.indexOf('?') >= 0 ? '&' : '?') + 'tag=' + encodeURIComponent(activeTag);
+    if (activeSpace) url += (url.indexOf('?') >= 0 ? '&' : '?') + 'space=' + encodeURIComponent(activeSpace);
+    countEl.textContent = 'Loading…';
+    return getJson(url).then(function (data) {
+      if (seq !== loadSeq) return;
+      var list = Array.isArray(data) ? data : (data.results || data.items || []);
+      items = list;
+      render();
+      var n = items.length;
+      var txt = n + (n === 1 ? ' item' : ' items');
+      if (q) txt += ' for "' + q + '"';
+      if (activeTag) txt += ' · tag: ' + activeTag;
+      if (activeSpace) txt += ' · ' + spaceTitle();
+      countEl.textContent = txt;
+      renderCrumb(n + (n === 1 ? ' item' : ' items'));
+    }).catch(function (e) {
+      if (seq !== loadSeq) return;
+      items = [];
+      render();
+      countEl.textContent = 'Error: ' + e.message;
+    });
+  }
+
+  function loadTrash() {
+    countEl.textContent = 'Loading…';
+    return getJson('/api/trash').then(function (data) {
+      trashItems = Array.isArray(data) ? data : ((data && Array.isArray(data.items)) ? data.items : []);
+      trashCount = trashItems.length;
+      renderNav();
+      gridEl.classList.add('hidden');
+      trashlistEl.classList.remove('hidden');
+      trashbarEl.classList.remove('hidden');
+      trashlistEl.textContent = '';
+      emptyTrashEl.disabled = trashItems.length === 0;
+      trashNoteEl.textContent = trashItems.length ? (trashItems.length + ' item(s) in trash') : 'Trash is empty';
+      if (!trashItems.length) {
+        var em = document.createElement('div');
+        em.className = 'empty';
+        em.textContent = 'Trash is empty.';
+        trashlistEl.appendChild(em);
+      } else {
+        trashItems.forEach(function (it) {
+          var row = document.createElement('div');
+          row.className = 'trash-row';
+          var t = document.createElement('div');
+          t.className = 't';
+          var tt = document.createElement('div');
+          tt.className = 'tt';
+          tt.textContent = it.title ? it.title : '(untitled)';
+          var tm = document.createElement('div');
+          tm.className = 'tm';
+          tm.textContent = it.id + (it.type ? ' · ' + it.type : '');
+          t.appendChild(tt); t.appendChild(tm);
+          var rb = document.createElement('button');
+          rb.type = 'button';
+          rb.textContent = 'Restore';
+          rb.addEventListener('click', function () { restoreItem(it); });
+          row.appendChild(t); row.appendChild(rb);
+          trashlistEl.appendChild(row);
+        });
+      }
+      countEl.textContent = trashItems.length + ' in trash';
+      renderCrumb(trashItems.length + ' in trash');
+      trashbarEl.classList.remove('hidden');
+    }).catch(function (e) {
+      countEl.textContent = 'Error: ' + e.message;
+    });
+  }
+
+  function trashItem(it) {
+    // Moving to Trash is reversible (sidebar: Trash -> Restore), so no confirm dialog.
+    postJson('/api/item/' + encodeURIComponent(it.id) + '/trash', {}).then(function () {
+      if (current && current.id === it.id) closeModal();
+      trashCount += 1;
+      toast('Moved to Trash — sidebar: Trash to restore');
+      return loadSpaces().then(function () { load(); });
+    }).catch(function (e) {
+      toast('Could not move to Trash: ' + e.message);
+    });
+  }
+
+  function restoreItem(it) {
+    postJson('/api/item/' + encodeURIComponent(it.id) + '/restore', {}).then(function () {
+      return loadSpaces().then(function () {
+        if (view === 'trash') loadTrash(); else load();
+      });
+    }).catch(function (e) {
+      toast('Could not restore: ' + e.message);
+    });
+  }
+
+  function setItemSpace(it, nextId) {
+    return postJson('/api/item/' + encodeURIComponent(it.id) + '/space', { spaceId: nextId }).then(function () {
+      it.spaceId = nextId;
+      if (current && current.id === it.id) {
+        spaceSel.value = nextId || '';
+        updateModalMeta();
+      }
+      return loadSpaces().then(function () {
+        if (view === 'browse') load();
+      });
+    }).catch(function (e) {
+      toast('Could not change space: ' + e.message);
+    });
+  }
+
+  function loadTags() {
+    return getJson('/api/tags').then(function (data) {
+      var tags = (data && Array.isArray(data.tags)) ? data.tags : [];
+      tagsEl.textContent = '';
+      tags.slice(0, 30).forEach(function (t) {
+        var btn = document.createElement('button');
+        btn.type = 'button';
+        btn.className = 'chip';
+        btn.textContent = t.name + ' (' + t.count + ')';
+        btn.title = t.name;
+        btn.addEventListener('click', function () {
+          activeTag = (activeTag === t.name) ? '' : t.name;
+          syncChips();
+          load();
+        });
+        btn.setAttribute('data-tag', t.name);
+        tagsEl.appendChild(btn);
+      });
+      syncChips();
+    }).catch(function () { tagsEl.textContent = ''; });
+  }
+
+  function syncChips() {
+    var chips = tagsEl.querySelectorAll('.chip');
+    for (var i = 0; i < chips.length; i++) {
+      var on = chips[i].getAttribute('data-tag') === activeTag && activeTag !== '';
+      chips[i].classList.toggle('on', on);
+    }
+  }
+
+  function spaceTotal() {
+    var n = uncategorized;
+    spaces.forEach(function (s) { n += (s.count || 0); });
+    return n;
+  }
+
+  function loadSpaces() {
+    return getJson('/api/spaces').then(function (data) {
+      spaces = (data && Array.isArray(data.spaces)) ? data.spaces : [];
+      uncategorized = (data && typeof data.uncategorized === 'number') ? data.uncategorized : 0;
+      spaceNames = {};
+      spaces.forEach(function (s) { spaceNames[s.id] = s.name || s.id; });
+      renderNav();
+    }).catch(function () {});
+  }
+
+  function createSpace() {
+    var inp = $('new-space-name');
+    var name = (inp.value || '').trim();
+    if (!name) { inp.focus(); return; }
+    postJson('/api/spaces', { name: name }).then(function (saved) {
+      inp.value = '';
+      return loadSpaces().then(function () {
+        if (saved && saved.id) switchView(saved.id, 'browse');
+      });
+    }).catch(function (e) {
+      toast('Could not create space: ' + e.message);
+    });
+  }
+
+  function deleteSpace(id) {
+    var label = spaceNames[id] || id;
+    if (!window.confirm('Delete space "' + label + '"? Items stay in the catalog, uncategorized.')) return;
+    postJson('/api/spaces/delete', { id: id }).then(function () {
+      if (activeSpace === id) activeSpace = '';
+      return loadSpaces().then(function () { load(); });
+    }).catch(function (e) {
+      toast('Could not delete space: ' + e.message);
+    });
+  }
+
+  function fillSpaceSelect(it) {
+    spaceSel.textContent = '';
+    var opt0 = document.createElement('option');
+    opt0.value = '';
+    opt0.textContent = '(none)';
+    spaceSel.appendChild(opt0);
+    spaces.forEach(function (s) {
+      var o = document.createElement('option');
+      o.value = s.id;
+      o.textContent = s.name || s.id;
+      spaceSel.appendChild(o);
+    });
+    spaceSel.value = it.spaceId || '';
+  }
+
+  function spaceLabel(it) {
+    if (!it.spaceId) return '—';
+    return spaceNames[it.spaceId] || it.spaceId;
+  }
+
+  function updateModalMeta() {
+    if (!current) return;
+    var it = current;
+    var meta = [];
+    if (it.createdAt) meta.push(it.createdAt);
+    if (it.width && it.height) meta.push(it.width + '×' + it.height);
+    meta.push('space: ' + spaceLabel(it));
+    metaEl.textContent = meta.join(' · ');
+    var inThisSpace = view === 'browse' && activeSpace && activeSpace !== 'none' && it.spaceId === activeSpace;
+    unsaveEl.classList.toggle('hidden', !inThisSpace);
+  }
+
+  function setField(el, wrap, value) {
+    if (value) {
+      el.textContent = value;
+      wrap.classList.remove('hidden');
+    } else {
+      el.textContent = '';
+      wrap.classList.add('hidden');
+    }
+  }
+
+  function openModal(it) {
+    current = it;
+    mediaEl.textContent = '';
+    if (isVideo(it)) {
+      var v = document.createElement('video');
+      v.src = mediaUrl(it);
+      v.controls = true;
+      v.preload = 'metadata';
+      v.poster = '/api/thumb/' + encodeURIComponent(it.id);
+      v.className = 'video';
+      v.addEventListener('error', function () {
+        mediaEl.textContent = '';
+        var b = document.createElement('div');
+        b.className = 'empty';
+        b.textContent = 'Video could not be loaded.';
+        mediaEl.appendChild(b);
+      });
+      mediaEl.appendChild(v);
+    } else {
+      var img = document.createElement('img');
+      img.src = mediaUrl(it);
+      img.alt = it.title || '';
+      img.addEventListener('error', function () {
+        mediaEl.textContent = '';
+        var b = document.createElement('div');
+        b.className = 'empty';
+        b.textContent = 'Image could not be loaded.';
+        mediaEl.appendChild(b);
+      });
+      mediaEl.appendChild(img);
+    }
+    titleEl.textContent = it.title ? it.title : '(untitled)';
+    setField(summaryEl, summaryWrap, it.imageSummary || '');
+    setField(contextEl, contextWrap, it.imageContext || '');
+    patternsEl.textContent = '';
+    var pats = Array.isArray(it.patterns) ? it.patterns : [];
+    if (!pats.length) {
+      var none = document.createElement('span');
+      none.className = 'muted';
+      none.textContent = 'none';
+      patternsEl.appendChild(none);
+    } else {
+      pats.forEach(function (p) {
+        var s = document.createElement('span');
+        s.className = 'pat';
+        var conf = (typeof p.confidence === 'number') ? ' ' + p.confidence.toFixed(2) : '';
+        s.textContent = (p.name || '') + conf;
+        patternsEl.appendChild(s);
+      });
+    }
+    fillSpaceSelect(it);
+    updateModalMeta();
+    modalEl.classList.remove('hidden');
+    copyEl.textContent = 'Copy path';
+  }
+
+  function closeModal() {
+    modalEl.classList.add('hidden');
+    mediaEl.textContent = '';
+    current = null;
+    copyEl.textContent = 'Copy path';
+  }
+
+  function openOriginal(it) {
+    if (it) window.open(mediaUrl(it), '_blank', 'noopener');
+  }
+
+  function copyText(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(text);
+    }
+    return new Promise(function (resolve, reject) {
+      try {
+        var ta = document.createElement('textarea');
+        ta.value = text;
+        ta.style.position = 'fixed';
+        ta.style.opacity = '0';
+        document.body.appendChild(ta);
+        ta.select();
+        var ok = document.execCommand('copy');
+        document.body.removeChild(ta);
+        if (ok) resolve(); else reject(new Error('copy failed'));
+      } catch (e) { reject(e); }
+    });
+  }
+
+  function moveSelection(delta) {
+    if (!items.length) return;
+    var next = selected < 0 ? (delta > 0 ? 0 : items.length - 1) : selected + delta;
+    if (next < 0) next = 0;
+    if (next >= items.length) next = items.length - 1;
+    if (selected >= 0 && cardEls[selected]) cardEls[selected].classList.remove('sel');
+    selected = next;
+    if (cardEls[selected]) {
+      cardEls[selected].classList.add('sel');
+      cardEls[selected].scrollIntoView({ block: 'nearest' });
+    }
+  }
+
+  qEl.addEventListener('input', function () {
+    query = qEl.value;
+    clearTimeout(timer);
+    timer = setTimeout(load, 120);
+  });
+  qEl.addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') {
+      e.preventDefault();
+      query = qEl.value;
+      clearTimeout(timer);
+      load();
+    }
+  });
+  orEl.addEventListener('change', function () {
+    anyWord = orEl.checked;
+    load();
+  });
+  $('new-space').addEventListener('click', createSpace);
+  $('new-space-name').addEventListener('keydown', function (e) {
+    if (e.key === 'Enter') { e.preventDefault(); createSpace(); }
+  });
+  $('backdrop').addEventListener('click', closeModal);
+  $('close').addEventListener('click', closeModal);
+  copyEl.addEventListener('click', function () {
+    if (!current) return;
+    var text = imagePathOf(current);
+    copyText(text).then(function () {
+      copyEl.textContent = 'Copied';
+      setTimeout(function () { copyEl.textContent = 'Copy path'; }, 1200);
+    }).catch(function () {
+      copyEl.textContent = 'Copy failed';
+      setTimeout(function () { copyEl.textContent = 'Copy path'; }, 1200);
+    });
+  });
+  openEl.addEventListener('click', function () { openOriginal(current); });
+  unsaveEl.addEventListener('click', function () {
+    if (!current) return;
+    setItemSpace(current, null);
+  });
+  trashEl.addEventListener('click', function () {
+    if (!current) return;
+    trashItem(current);
+  });
+  emptyTrashEl.addEventListener('click', function () {
+    if (!trashItems.length) return;
+    if (!window.confirm('Permanently delete ' + trashItems.length + ' item(s) in Trash? This cannot be undone.')) return;
+    postJson('/api/trash/empty', {}).then(function () {
+      return loadTrash();
+    }).catch(function (e) {
+      toast('Could not empty trash: ' + e.message);
+    });
+  });
+  spaceSel.addEventListener('change', function () {
+    if (!current) return;
+    var val = spaceSel.value;
+    setItemSpace(current, val ? val : null);
+  });
+
+  document.addEventListener('keydown', function (e) {
+    var t = e.target;
+    var typing = t && (t.tagName === 'INPUT' || t.tagName === 'TEXTAREA' || t.isContentEditable);
+    if (e.key === 'Escape') {
+      if (!modalEl.classList.contains('hidden')) { e.preventDefault(); closeModal(); }
+      return;
+    }
+    if (e.key === '/' && !typing) {
+      e.preventDefault();
+      qEl.focus();
+      qEl.select();
+      return;
+    }
+    if (typing) return;
+    var modalOpen = !modalEl.classList.contains('hidden');
+    if (!modalOpen) {
+      if (e.key === 'j' || e.key === 'ArrowDown') { e.preventDefault(); moveSelection(1); }
+      else if (e.key === 'k' || e.key === 'ArrowUp') { e.preventDefault(); moveSelection(-1); }
+      else if (e.key === 'Enter') {
+        var it = selected >= 0 ? items[selected] : null;
+        if (it) openModal(it);
+      } else if (e.key === 'o') {
+        var it2 = selected >= 0 ? items[selected] : null;
+        if (it2) openOriginal(it2);
+      }
+    } else if (e.key === 'o') {
+      openOriginal(current);
+    }
+  });
+
+  loadTags();
+  loadSpaces().then(function () {
+    renderCrumb('');
+    load();
+  });
+})();
+</script>
+</body>
+</html>
+"#
+}

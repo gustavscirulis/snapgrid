@@ -1,0 +1,212 @@
+namespace snapgrid
+
+/// Write one `item_json` line per item to `out_path` (atomic) and return the count.
+/// On write failure returns 0.
+pub fn export_jsonl(storage: str, items: [Meta], out_path: str) -> u64 needs { std.sys.Fs } {
+    let b = std.bytes.Bytes.new()
+    let b = move b
+    for i in 0..items.len() {
+        b.push_str(item_json(storage, items[i], .None))
+        b.push_byte('\n')
+    }
+    let text = b.to_str() ?? ""
+    let bytes = std.bytes.of_str(text)
+    let ok = try {
+        std.sys.Fs.write_atomic(out_path, bytes.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if ok { items.len() } else { 0 }
+}
+
+/// Copy an external file into the storage `images/` dir, probe its size with
+/// `magick identify`, write its metadata atomically and make a thumbnail for images.
+/// Never fails; returns `.None` for a missing input or any IO error.
+pub fn import_file(dir: str, path: str, space: Option<str>) -> Option<Meta> needs { std.sys.Fs, std.sys.Process, std.sys.Clock, std.sys.Random } {
+    if !(std.sys.Fs.exists(path) ?? false) { return .None }
+    let ext = export_file_ext_lower(path)
+    let is_video = ext == "mp4" || ext == "mov" || ext == "webm"
+    let prefix = if is_video { "vid_" } else { "img_" }
+    let out_ext = if is_video { ".mp4" } else { ".png" }
+    let ts = std.sys.Clock.wall()
+    let ms: u64 = if ts.ns > 0 { ts.ns.to_u64() / 1_000_000u64 } else { 0 }
+    let id = "${prefix}${ms}_${export_rand_hex6()}"
+    let images_dir = "${dir}/images"
+    let metadata_dir = "${dir}/metadata"
+    let thumbnails_dir = "${dir}/thumbnails"
+    let dirs_ok = try {
+        std.sys.Fs.make_dir_all(images_dir)?
+        std.sys.Fs.make_dir_all(metadata_dir)?
+        std.sys.Fs.make_dir_all(thumbnails_dir)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !dirs_ok { return .None }
+    let copy_path = "${images_dir}/${id}${out_ext}"
+    let copied = try {
+        std.sys.Fs.copy_file(path, copy_path)?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !copied { return .None }
+    let dims = if is_video { export_probe_dims_video(copy_path) } else { export_probe_dims(copy_path) }
+    let meta = Meta {
+        id: id.clone(),
+        r#type: if is_video { "video" } else { "image" },
+        width: dims.0,
+        height: dims.1,
+        createdAt: export_iso8601_utc(ts),
+        title: "",
+        filePath: copy_path.clone(),
+        spaceId: space.clone(),
+        imageContext: "",
+        imageSummary: "",
+        patterns: Vec.new<Pattern>(),
+    }
+    let json = std.json.encode(meta)
+    let meta_path = "${metadata_dir}/${id}.json"
+    let wrote = try {
+        let body = std.bytes.of_str(json)
+        std.sys.Fs.write_atomic(meta_path, body.view_of())?
+        true
+    } catch {
+        std.sys.IoError { .. } => false,
+    }
+    if !wrote { return .None }
+    let _ = ensure_thumbnail(dir, meta)
+    .Some(meta)
+}
+
+/// Lowercase extension without the dot, or "" when the path has none.
+priv fn export_file_ext_lower(path: str) -> str {
+    let dot: i64 = -1
+    for i in 0..path.len() {
+        let c = path.byte(i)
+        if c == '/' {
+            dot = -1
+        }
+        if c == '.' {
+            dot = i.to_i64()
+        }
+    }
+    if dot < 0 { return "" }
+    let out = std.bytes.Bytes.new()
+    let out = move out
+    let start = dot.to_u64() + 1
+    if start > path.len() { return "" }
+    for i in start..path.len() {
+        let c = path.byte(i)
+        if c >= 'A' && c <= 'Z' {
+            out.push_byte(c + 32u8)
+        } else {
+            out.push_byte(c)
+        }
+    }
+    out.to_str() ?? ""
+}
+
+/// Six lowercase hex digits from `std.sys.Random`, falling back to a mixed
+/// monotonic clock value when the OS random source is unavailable.
+priv fn export_rand_hex6() -> str needs { std.sys.Random, std.sys.Clock } {
+    let rb: Vec<u8> = try {
+        std.sys.Random.bytes(3)?
+    } catch {
+        std.os.Errno { .. } => Vec.new<u8>(),
+    }
+    let v: u64 = if rb.len() >= 3 {
+        (rb[0].to_u64() << 16u64) | (rb[1].to_u64() << 8u64) | rb[2].to_u64()
+    } else {
+        std.rand.splitmix_mix(std.sys.Clock.now() ^ 0x9E37_79B9_7F4A_7C15u64) & 0xFF_FFFFu64
+    }
+    let out = std.bytes.Bytes.with_capacity(6)
+    let out = move out
+    for i in 0..6u64 {
+        let shift = 20u64 - i * 4u64
+        out.push_byte(std.enc.hex_digit_lower((v >> shift) & 15u64))
+    }
+    out.to_str() ?? "000000"
+}
+
+/// Width and height reported by `magick identify`; `(0, 0)` on any failure.
+priv fn export_probe_dims(path: str) -> (u64, u64) needs { std.sys.Process } {
+    let cmd = std.sys.command("magick")
+    cmd.args = ["identify", "-format", "%w %h", path.clone()]
+    let ran = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return (0u64, 0u64),
+    }
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) { return (0u64, 0u64) }
+    let parts = ran.stdout.trim().split(" ")
+    if parts.len() < 2 { return (0u64, 0u64) }
+    let w = std.num.parse_u64(parts[0]) ?? 0
+    let h = std.num.parse_u64(parts[1]) ?? 0
+    (w, h)
+}
+
+/// Video dimensions via ffprobe; (0,0) when ffprobe fails.
+priv fn export_probe_dims_video(path: str) -> (u64, u64) needs { std.sys.Process } {
+    let cmd = std.sys.command("ffprobe")
+    cmd.args = ["-v".clone(), "error".clone(), "-select_streams".clone(), "v:0".clone(), "-show_entries".clone(), "stream=width,height".clone(), "-of".clone(), "csv=p=0:s=x".clone(), path.clone()]
+    let ran = try {
+        std.sys.Process.run(cmd)?
+    } catch {
+        std.sys.IoError { .. } | std.sys.Nonzero { .. } => return (0u64, 0u64),
+    }
+    if !(ran.status is std.sys.Exit.Code { code: 0u8 }) { return (0u64, 0u64) }
+    let parts = ran.stdout.trim().split("x")
+    if parts.len() < 2 { return (0u64, 0u64) }
+    let w = std.num.parse_u64(parts[0]) ?? 0
+    let h = std.num.parse_u64(parts[1]) ?? 0
+    (w, h)
+}
+
+/// Floor division for possibly negative values.
+priv fn export_div_floor(a: i64, b: i64) -> i64 {
+    let q = a / b
+    let r = a - q * b
+    if r < 0 { q - 1 } else { q }
+}
+
+priv fn export_push_pad2(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte('0' + ((v / 10u64) % 10u64).to_u8())
+    out.push_byte('0' + (v % 10u64).to_u8())
+}
+
+priv fn export_push_pad4(mut out: std.bytes.Bytes, v: u64) {
+    out.push_byte('0' + ((v / 1000u64) % 10u64).to_u8())
+    out.push_byte('0' + ((v / 100u64) % 10u64).to_u8())
+    out.push_byte('0' + ((v / 10u64) % 10u64).to_u8())
+    out.push_byte('0' + (v % 10u64).to_u8())
+}
+
+/// UTC timestamp formatted as `YYYY-MM-DDTHH:MM:SS.000Z` from epoch seconds.
+priv fn export_iso8601_utc(ts: std.time.Timestamp) -> str {
+    let secs = export_div_floor(ts.ns, 1_000_000_000i64)
+    let days = export_div_floor(secs, 86_400i64)
+    let rem = secs - days * 86_400i64
+    let out = std.bytes.Bytes.with_capacity(24)
+    let out = move out
+    if days < std.time.CIVIL_MIN_DAY || days > std.time.CIVIL_MAX_DAY {
+        out.push_str("1970-01-01T00:00:00.000Z")
+        return out.to_str() ?? "1970-01-01T00:00:00.000Z"
+    }
+    let d = std.time.civil_from_days(days)
+    let year: u64 = if d.year < 0 { 0 } else { d.year.to_u64() }
+    export_push_pad4(mut out, year)
+    out.push_byte('-')
+    export_push_pad2(mut out, d.month.to_u64())
+    out.push_byte('-')
+    export_push_pad2(mut out, d.day.to_u64())
+    out.push_byte('T')
+    export_push_pad2(mut out, (rem / 3600i64).to_u64())
+    out.push_byte(':')
+    export_push_pad2(mut out, ((rem % 3600i64) / 60i64).to_u64())
+    out.push_byte(':')
+    export_push_pad2(mut out, (rem % 60i64).to_u64())
+    out.push_str(".000Z")
+    out.to_str() ?? "1970-01-01T00:00:00.000Z"
+}

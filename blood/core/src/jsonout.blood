@@ -1,0 +1,147 @@
+namespace snapgrid
+
+/// JSON-quote a string.
+pub fn json_str(s: str) -> str { std.json.encode(s) }
+
+fn opt_str_json(v: Option<str>) -> str {
+    match v {
+        .Some(x) => json_str(x),
+        .None => "null",
+    }
+}
+
+fn opt_u64_json(v: Option<u64>) -> str {
+    match v {
+        .Some(x) => "${x}",
+        .None => "null",
+    }
+}
+
+fn patterns_json(ps: Vec<Pattern>) -> str {
+    let out = std.bytes.Bytes.new()
+    let out = move out
+    out.push_byte('[')
+    for i in 0..ps.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"name\":")
+        out.push_str(json_str(ps[i].name))
+        out.push_str(",\"confidence\":${ps[i].confidence}}")
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+fn strings_json(xs: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    let out = move out
+    out.push_byte('[')
+    for i in 0..xs.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(json_str(xs[i]))
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+fn meta_core_json(m: Meta) -> str {
+    let out = std.bytes.Bytes.new()
+    let out = move out
+    out.push_str("\"id\":")
+    out.push_str(json_str(m.id))
+    out.push_str(",\"type\":")
+    out.push_str(json_str(m.r#type))
+    out.push_str(",\"width\":${m.width},\"height\":${m.height},\"createdAt\":")
+    out.push_str(opt_str_json(if m.createdAt.is_empty() { .None } else { .Some(m.createdAt.clone()) }))
+    out.push_str(",\"title\":")
+    out.push_str(json_str(m.title))
+    out.push_str(",\"filePath\":")
+    out.push_str(opt_str_json(if m.filePath.is_empty() { .None } else { .Some(m.filePath.clone()) }))
+    out.push_str(",\"spaceId\":")
+    out.push_str(opt_str_json(m.spaceId))
+    out.push_str(",\"imageContext\":")
+    out.push_str(json_str(m.imageContext))
+    out.push_str(",\"imageSummary\":")
+    out.push_str(json_str(m.imageSummary))
+    out.push_str(",\"patterns\":")
+    out.push_str(patterns_json(m.patterns))
+    out.push_str(",\"taggedBy\":")
+    out.push_str(opt_str_json(m.taggedBy))
+    out.push_str(",\"taggedAt\":")
+    out.push_str(opt_str_json(m.taggedAt))
+    out.push_str(",\"tagModel\":")
+    out.push_str(opt_str_json(m.tagModel))
+    out.push_str(",\"tagOcrEngine\":")
+    out.push_str(opt_str_json(m.tagOcrEngine))
+    out.push_str(",\"tagOcrChars\":")
+    out.push_str(opt_u64_json(m.tagOcrChars))
+    out.push_str(",\"tagDominantColors\":")
+    out.push_str(strings_json(m.tagDominantColors))
+    out.push_str(",\"ocrText\":")
+    out.push_str(opt_str_json(m.ocrText))
+    out.to_str() ?? ""
+}
+
+/// Absolute image path for an item: storage/images/<id>.(png|mp4), else its filePath.
+pub fn media_path_of(storage: str, m: Meta) -> str needs { std.sys.Fs } {
+    let ext = if m.is_video() { ".mp4" } else { ".png" }
+    let derived = "${storage}/images/${m.id}${ext}"
+    if derived_exists(derived) { return derived }
+    m.filePath.clone()
+}
+
+fn derived_exists(p: str) -> bool needs { std.sys.Fs } {
+    std.sys.Fs.exists(p) ?? false
+}
+
+pub fn thumb_path_of(storage: str, id: str) -> Option<str> needs { std.sys.Fs } {
+    let p = "${storage}/thumbnails/${id}.jpg"
+    if derived_exists(p) { .Some(p) } else { .None }
+}
+
+/// Full item object with resolved imagePath/thumbnailPath and optional score.
+pub fn item_json(storage: str, m: Meta, score: Option<f64>) -> str needs { std.sys.Fs } {
+    let core = meta_core_json(m)
+    let out = std.bytes.Bytes.new()
+    let out = move out
+    out.push_byte('{')
+    out.push_str(core)
+    out.push_str(",\"imagePath\":")
+    out.push_str(json_str(media_path_of(storage, m)))
+    out.push_str(",\"thumbnailPath\":")
+    out.push_str(opt_str_json(thumb_path_of(storage, m.id)))
+    match score {
+        .Some(s) => out.push_str(",\"score\":${s}"),
+        .None => {}
+    }
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn items_json(storage: str, items: [Meta]) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    let out = move out
+    out.push_byte('[')
+    for i in 0..items.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(item_json(storage, items[i], .None))
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+/// `{query, storage, count, results:[{...item, score}]}` for a search call.
+pub fn search_json(storage: str, query: str, items: [Meta], hits: Vec<Hit>) -> str needs { std.sys.Fs } {
+    let out = std.bytes.Bytes.new()
+    let out = move out
+    out.push_str("{\"query\":")
+    out.push_str(json_str(query))
+    out.push_str(",\"storage\":")
+    out.push_str(json_str(storage))
+    out.push_str(",\"count\":${hits.len()},\"results\":[")
+    for i in 0..hits.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(item_json(storage, items[hits[i].index], .Some(hits[i].score)))
+    }
+    out.push_str("]}")
+    out.to_str() ?? "{}"
+}

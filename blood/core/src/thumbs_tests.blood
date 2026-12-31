@@ -1,0 +1,28 @@
+namespace snapgrid
+
+test "generate_missing creates thumbnail then skips" {
+    provide { std.sys.Host } {
+        let td: std.r#test.TempDir = std.r#test.TempDir.with_prefix("snapgrid-thumbs-")?
+        defer std.r#test.TempDir.close_quiet(move td)
+        let root: str = std.r#test.TempDir.path(td)
+        let images = "${root}/images"
+        let metadata = "${root}/metadata"
+        std.sys.Fs.make_dir_all(images)?
+        std.sys.Fs.make_dir_all(metadata)?
+        let png = "${images}/img_test.png"
+        let cmd = std.sys.command("magick")
+        cmd.args = ["-size", "20x10", "xc:red", png.clone()]
+        let ran = try { std.sys.Process.run(cmd)? } catch { _ => { assert false; return } }
+        assert ran.status is std.sys.Exit.Code { code: 0u8 }
+        let meta = r#"{"id":"img_test","type":"image","width":20,"height":10,"createdAt":"2026-01-01T00:00:00.000Z","title":"t","filePath":""}"#
+        std.sys.write_text("${metadata}/img_test.json", meta)?
+        let rep = generate_missing(root, 0)
+        assert rep.generated == 1
+        assert rep.failed == 0
+        assert has_thumbnail(root, "img_test")
+        let again = generate_missing(root, 0)
+        assert again.generated == 0
+        assert again.skipped == 1
+        assert missing_thumbnails(root).len() == 0
+    }
+}

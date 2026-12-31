@@ -1,0 +1,108 @@
+namespace snapgrid.gui
+
+/// Decode one JPEG thumbnail to RGBA8 with ImageMagick and upload it to the
+/// window host. Missing or unreadable thumbnails are skipped, never fatal.
+fn load_thumb(mut app: App, id: str) needs { ui.WindowHost, std.sys.Process, std.sys.Fs } {
+    if app.images.contains(id) { return }
+    if app.handle == 0u64 { return }
+    let path_opt = snapgrid.thumb_path_of(app.st.storage, id)
+    if path_opt is .None { return }
+    let thumb = path_opt.unwrap_or("")
+    if thumb.is_empty() { return }
+    let tmp = "/tmp/snapgrid-gui-${id}.rgba"
+    let cmd = std.sys.command("magick")
+    cmd.args = [thumb, "-resize", "160x120!", "-depth", "8", "rgba:${tmp}"]
+    let ok = try {
+        std.sys.Process.run_status(cmd)?
+        true
+    } catch {
+        _ => false
+    }
+    if ok {
+        let data = try { std.sys.Fs.read(tmp)? } catch { _ => return }
+        if data.len() == THUMB_W * THUMB_H * 4u64 {
+            let raw = ui.WindowHost.image(app.handle, 0u64, data.view_of(), THUMB_W, THUMB_H)
+            if raw != 0u64 {
+                app.images.insert(id.clone(), ui.ImageId { raw: raw.to_u32() })
+            }
+        }
+    }
+    try { std.sys.Fs.remove(tmp)? } catch { _ => {} }
+}
+
+/// Load thumbnails for the rows that are currently visible around the selection.
+pub fn App.ensure_visible(mut app: App) needs { ui.WindowHost, std.sys.Process, std.sys.Fs } {
+    let total = app.st.filtered.len()
+    if total == 0u64 { return }
+    let top = top_row_for(app.st.selected)
+    let end = std.num.min<u64>(total, (top + VISIBLE_ROWS) * GRID_COLS)
+    let start = top * GRID_COLS
+    for fi in start..end {
+        let item_ix = app.st.filtered[fi]
+        if item_ix < app.st.items.len() {
+            if app.st.items[item_ix].is_video() { continue }
+            let id = app.st.items[item_ix].id.clone()
+            load_thumb(mut app, id)
+        }
+    }
+}
+
+pub fn main() -> u8 {
+    provide { ui.WindowHost, std.sys.SystemFs, std.sys.SystemProcess, std.sys.SystemEnv } {
+        let storage = snapgrid.storage_resolve()
+        let sh = ui.Window.open(1280.0, 860.0, "SnapGrid", .Dark, ui.SurfaceMode.Standard {})
+        if !sh.is_open() { return 2u8 }
+        defer sh.close()
+        let st = initial_state(storage)
+        let app = App { st: move st, handle: sh.host_handle(), images: Map.new<str, ui.ImageId>() }
+        app.ensure_visible()
+        let scene = ui.Scene.new<UiMsg>(1280.0, 860.0)
+        sh.run_with(mut scene, mut app, 16u64, draw, |mut a: App, move msg: UiMsg, move cmds: ui.Cmds<UiMsg>| -> ui.Cmds<UiMsg> {
+            match move msg {
+                .Query(text) => {
+                    a.st.set_query(text)
+                    a.ensure_visible()
+                }
+                .Submit => {
+                    a.st.refresh_filter()
+                    a.ensure_visible()
+                }
+                .ToggleOr => {
+                    a.st.toggle_or_mode()
+                    a.ensure_visible()
+                }
+                .Next => {
+                    a.st.select_next()
+                    a.ensure_visible()
+                }
+                .Prev => {
+                    a.st.select_prev()
+                    a.ensure_visible()
+                }
+                .Select(i) => {
+                    a.st.select_index(i)
+                    a.ensure_visible()
+                }
+                .OpenDetail => a.st.open_detail()
+                .CloseDetail => a.st.close_detail()
+                .ToggleTag(i) => {
+                    a.st.toggle_tag(i)
+                    a.ensure_visible()
+                }
+                .ClearTag => {
+                    a.st.clear_tag()
+                    a.ensure_visible()
+                }
+                .FocusSearch => cmds.focus(ui.key("root").child("top").child("search"))
+                .Escape => {
+                    a.st.close_detail()
+                    a.st.clear_tag()
+                    cmds.focus(ui.Id.none())
+                    a.ensure_visible()
+                }
+            }
+            move cmds
+        })
+        0u8
+    }
+}

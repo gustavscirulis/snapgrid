@@ -1,0 +1,104 @@
+namespace snapgrid
+
+priv fn run_cmd(prog: str, move args: Vec<str>) -> Option<std.sys.Output> needs { std.sys.Process } {
+    let cmd = std.sys.command(prog)
+    cmd.args = move args
+    try { .Some(std.sys.Process.run_status(cmd)?) } catch {
+        std.sys.IoError { .. } => .None
+    }
+}
+
+priv fn ok_out(prog: str, move args: Vec<str>) -> Option<str> needs { std.sys.Process } {
+    let o = run_cmd(prog, move args)
+    if o is .Some(v) {
+        if v.status is std.sys.Exit.Code { code: 0u8 } { .Some(v.stdout) } else { .None }
+    } else {
+        .None
+    }
+}
+
+priv fn after_hash(line: str) -> str {
+    let n = line.len()
+    let i: u64 = 0
+    let at: u64 = n
+    while i < n && at == n {
+        if line.byte(i) == '#' { at = i }
+        i += 1
+    }
+    if at < n { line[at + 1..n] } else { "" }
+}
+
+priv fn to_lower_hex(s: str) -> str {
+    let b = std.bytes.Bytes.with_capacity(s.len())
+    let b = move b
+    for i in 0..s.len() {
+        let c = s.byte(i)
+        if c >= 'A' && c <= 'F' { b.push_byte(c + 32u8) } else { b.push_byte(c) }
+    }
+    b.to_str() ?? ""
+}
+
+priv fn is_hex(c: u8) -> bool {
+    (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F')
+}
+
+priv fn cap_utf8(move s: str, max: u64) -> str {
+    if s.len() <= max { return s }
+    let n = max
+    while n > 0 && (s.byte(n) & 0xC0u8) == 0x80u8 { n -= 1 }
+    s[0..n].clone()
+}
+
+pub fn ocr_text(path: str) -> str needs { std.sys.Process } {
+    let text = ""
+    let t = ok_out("tesseract", ["$path", "stdout", "-l", "eng", "--psm", "3"])
+    if t is .Some(v) { text = std.text.trim(v) }
+    if text.is_empty() {
+        let m = ok_out("magick", ["$path", "txt:-"])
+        if m is .Some(v) {
+            let kept: Vec<str> = []
+            for line in std.text.lines(v) {
+                let part = std.text.trim(after_hash(line))
+                if !part.is_empty() { kept.push(part) }
+            }
+            text = std.text.join(kept, "\n")
+        }
+    }
+    cap_utf8(std.text.trim(text), 8000)
+}
+
+pub fn dominant_colors(path: str, count: u64) -> Vec<str> needs { std.sys.Process } {
+    let out: Vec<str> = []
+    if count == 0 { return out }
+    let n_str = "$count"
+    let r = ok_out("magick", ["$path", "-resize", "64x64!", "-colors", n_str, "-format", "%c", "histogram:info:-"])
+    if r is .Some(v) {
+        for line in std.text.lines(v) {
+            if out.len() >= count { break }
+            let rest = std.text.trim(after_hash(line))
+            if rest.len() >= 6 {
+                let hex = rest[0..6]
+                let ok = is_hex(hex.byte(0)) && is_hex(hex.byte(1)) && is_hex(hex.byte(2)) && is_hex(hex.byte(3)) && is_hex(hex.byte(4)) && is_hex(hex.byte(5))
+                if ok { out.push(to_lower_hex(hex)) }
+            }
+        }
+    }
+    out
+}
+
+pub fn image_dimensions(path: str) -> Option<(u64, u64)> needs { std.sys.Process } {
+    let r = ok_out("magick", ["identify", "-format", "%w %h", path.clone()])
+    if r is .Some(v) {
+        let parts = std.text.split_whitespace(v)
+        if parts.len() >= 2 {
+            let w = try { std.num.parse_u64(parts[0])? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => 0u64
+            }
+            let h = try { std.num.parse_u64(parts[1])? } catch {
+                std.Malformed { .. } | std.Overflow { .. } => 0u64
+            }
+            if w > 0 && h > 0 { return .Some((w, h)) }
+        }
+    }
+    .None
+}

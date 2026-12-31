@@ -1,0 +1,5 @@
+Package {
+    name: "snapgrid"
+    src: "src"
+    caps: [.Fs, .Env, .Process, .Stdio, .Clock, .Random]
+}

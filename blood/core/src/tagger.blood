@@ -1,0 +1,412 @@
+namespace snapgrid
+
+@derive(std.Json)
+pub struct TagResult {
+    title: str = ""
+    imageContext: str = ""
+    imageSummary: str = ""
+    patterns: Vec<Pattern> = []
+}
+
+pub struct TagOptions {
+    limit: u64 = 0
+    force: bool = false
+    dry_run: bool = false
+    concurrency: u64 = 3
+    model: str = "deepseek-chat"
+}
+
+pub struct TagReport {
+    tagged: u64 = 0
+    skipped: u64 = 0
+    failed: u64 = 0
+    tokens_in: u64 = 0
+    tokens_out: u64 = 0
+}
+
+const API_URL: str = "https://api.deepseek.com/chat/completions"
+
+const SYSTEM_PROMPT: str = "You catalogue screenshots for a personal visual media library.
+You CANNOT see images. You only receive local evidence: OCR text, filename, dimensions, file size and dominant colors.
+Infer what the screenshot most likely shows from that evidence, and never claim to have viewed it.
+Reply with a single strict JSON object and nothing else."
+
+const SCHEMA_PROMPT: str = "Return exactly this JSON shape:
+{\"title\": \"...\", \"imageContext\": \"one sentence\", \"imageSummary\": \"2-3 sentences\", \"patterns\": [{\"name\": \"kebab-case tag\", \"confidence\": 0.0}]}
+Rules:
+- title: <= 60 chars, human-readable, specific to this screenshot (not the filename).
+- imageContext: one sentence on where/how this screenshot would be used.
+- imageSummary: 2-3 sentences describing visible content inferred from OCR, layout hints and colors.
+- patterns: 3-8 tags, lowercase kebab-case, covering UI type (e.g. dashboard, code-editor, terminal, chat, settings), visual style (dark-mode, light-mode, minimal), colors (e.g. blue-accent) and content (e.g. rust-code, slack, browser).
+- confidence: number between 0 and 1 reflecting how strongly the evidence supports the tag.
+Reply with a single STRICT JSON object and nothing else."
+
+priv fn clamp_chars(s: str, max: u64) -> str {
+    if std.text.char_count(s) <= max { return s.clone() }
+    let out = std.bytes.Bytes.new()
+    let out = move out
+    let n: u64 = 0
+    for c in s.chars() {
+        if n >= max { break }
+        let u: u32 = c
+        out.push_str(std.text.from_scalar(u))
+        n += 1
+    }
+    out.to_str() ?? ""
+}
+
+priv fn kebab_name(raw: str) -> str {
+    let low = lower_ascii(raw.trim())
+    let out = std.bytes.Bytes.new()
+    let out = move out
+    let dash = false
+    for i in 0..low.len() {
+        let c = low.byte(i)
+        let ok = (c >= 'a' && c <= 'z') || (c >= '0' && c <= '9')
+        if ok {
+            if dash && out.len() > 0 { out.push_byte('-') }
+            out.push_byte(c)
+            dash = false
+        } else {
+            dash = true
+        }
+    }
+    let s = out.to_str() ?? ""
+    if s.len() > 40 {
+        let cut = clamp_chars(s, 40)
+        cut.trim().clone()
+    } else {
+        s
+    }
+}
+
+priv fn get_val(v: std.json.Value, key: str) -> std.json.Value {
+    try { v.get(key)? } catch { _ => std.json.Value.from_u64(0) }
+}
+
+priv fn get_str_field(v: std.json.Value, key: str) -> str {
+    let x = get_val(v, key)
+    x.as_str() ?? ""
+}
+
+priv fn round2(x: f64) -> f64 {
+    let c = std.f64.clamp(x, 0.0, 1.0)
+    std.f64.round(c * 100.0) / 100.0
+}
+
+pub fn parse_model_content(content: str) -> Option<TagResult> {
+    let v = std.json.Value.parse(content) ?? { return .None }
+    if !v.is_object() { return .None }
+
+    let title_raw = clamp_chars(get_str_field(v, "title").trim(), 80)
+    let title = if title_raw.is_empty() { "Untitled screenshot".clone() } else { title_raw }
+    let image_context = clamp_chars(get_str_field(v, "imageContext").trim(), 240)
+    let image_summary = clamp_chars(get_str_field(v, "imageSummary").trim(), 600)
+
+    let patterns = Vec.new<Pattern>()
+    let pv = get_val(v, "patterns")
+    if pv.is_array() {
+        let count = pv.len()
+        for i in 0..count {
+            if patterns.len() >= 8 { break }
+            let item = try { pv.at(i)? } catch { _ => continue }
+            if !item.is_object() { continue }
+            let name = kebab_name(get_str_field(item, "name"))
+            if name.is_empty() { continue }
+            let conf = get_val(item, "confidence").as_f64() ?? 0.0
+            patterns.push(Pattern { name, confidence: round2(conf) })
+        }
+    }
+
+    .Some(TagResult { title, imageContext: image_context, imageSummary: image_summary, patterns })
+}
+
+priv fn base_name(p: str) -> str {
+    let parts = p.split("/")
+    if parts.len() == 0 { return p.clone() }
+    parts[parts.len() - 1].clone()
+}
+
+pub fn build_prompt(meta: Meta, ocr: str, colors: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    let out = move out
+    out.push_str("Evidence for one screenshot:\n")
+    let file = if meta.filePath.is_empty() { "${meta.id}.png" } else { base_name(meta.filePath) }
+    out.push_str("- filename: ${file}\n")
+    if !meta.title.is_empty() {
+        out.push_str("- existing title: ${meta.title}\n")
+    }
+    out.push_str("- dimensions: ${meta.width}x${meta.height}\n")
+    out.push_str("- createdAt: ${meta.createdAt}\n")
+    let color_text = if colors.len() == 0 { "unknown".clone() } else { std.text.join(colors, ", ") }
+    out.push_str("- dominant colors: ${color_text}\n")
+    out.push_str("- OCR engine: tesseract\n")
+    out.push_str("- OCR text (may be empty, noisy or partial):\n\"\"\"\n")
+    let ocr_clean = clamp_chars(ocr.trim(), 4000)
+    if ocr_clean.is_empty() {
+        out.push_str("(no readable text detected)")
+    } else {
+        out.push_str(ocr_clean)
+    }
+    out.push_str("\n\"\"\"\n\n")
+    out.push_str(SCHEMA_PROMPT)
+    out.to_str() ?? ""
+}
+
+priv fn patterns_to_json(ps: Vec<Pattern>) -> str {
+    let out = std.bytes.Bytes.new()
+    let out = move out
+    out.push_byte('[')
+    for i in 0..ps.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str("{\"name\":")
+        out.push_str(json_str(ps[i].name))
+        out.push_str(",\"confidence\":${ps[i].confidence}}")
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+priv fn strs_to_json(xs: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    let out = move out
+    out.push_byte('[')
+    for i in 0..xs.len() {
+        if i > 0 { out.push_byte(',') }
+        out.push_str(json_str(xs[i]))
+    }
+    out.push_byte(']')
+    out.to_str() ?? "[]"
+}
+
+priv fn load_items(dir: str) -> Vec<Meta> needs { std.sys.Fs } {
+    let cat = catalog_load(dir)
+    if cat.items.len() > 0 { return cat.items }
+    let md = "${dir}/metadata"
+    let entries = std.sys.Fs.list(md) ?? { return [] }
+    let out = Vec.new<Meta>()
+    for e in entries {
+        if !e.name.ends_with(".json") { continue }
+        let p = "${md}/${e.name}"
+        let txt = std.sys.Fs.read_text(p) ?? { continue }
+        let m = std.json.decode<Meta>(txt) ?? { continue }
+        out.push(move m)
+    }
+    out.sort_by { a: Meta, b: Meta =>
+        if a.createdAt != b.createdAt {
+            if a.createdAt > b.createdAt { .Less } else { .Greater }
+        } else if a.id != b.id {
+            if a.id > b.id { .Less } else { .Greater }
+        } else {
+            .Equal
+        }
+    }
+    out
+}
+
+priv fn write_temp(path: str, data: str) -> bool needs { std.sys.Fs } {
+    try {
+        std.sys.Fs.write_atomic(path, data)?
+        true
+    } catch { _ => false }
+}
+
+priv fn rm_quiet(path: str) needs { std.sys.Fs } {
+    let ex = std.sys.Fs.exists(path) ?? false
+    if ex {
+        let done = try {
+            std.sys.Fs.remove(path)?
+            true
+        } catch { _ => false }
+    }
+}
+
+priv fn sleep_secs(n: u64) needs { std.sys.Process } {
+    let cmd = std.sys.command("sleep")
+    cmd.args = ["${n}"]
+    let done = try {
+        std.sys.Process.run_status(cmd)?
+        true
+    } catch { _ => false }
+}
+
+priv fn chmod_600(path: str) needs { std.sys.Process } {
+    let cmd = std.sys.command("chmod")
+    cmd.args = ["600", path.clone()]
+    let done = try {
+        std.sys.Process.run_status(cmd)?
+        true
+    } catch { _ => false }
+}
+
+priv fn now_iso() -> str needs { std.sys.Process } {
+    let cmd = std.sys.command("date")
+    cmd.args = ["-u", "+%Y-%m-%dT%H:%M:%S.000Z"]
+    let ran = try { std.sys.Process.run_status(cmd)? } catch { _ => return "" }
+    if ran.status is std.sys.Exit.Code { code: 0u8 } { ran.stdout.trim() } else { "" }
+}
+
+priv fn curl_config(api_key: str) -> str {
+    "header = \"Authorization: Bearer ${api_key}\"\nheader = \"Content-Type: application/json\"\n"
+}
+
+priv fn request_body(model: str, prompt: str) -> str {
+    let out = std.bytes.Bytes.new()
+    let out = move out
+    out.push_str("{\"model\":")
+    out.push_str(json_str(model))
+    out.push_str(",\"messages\":[{\"role\":\"system\",\"content\":")
+    out.push_str(json_str(SYSTEM_PROMPT))
+    out.push_str("},{\"role\":\"user\",\"content\":")
+    out.push_str(json_str(prompt))
+    out.push_str("}],\"temperature\":0.2,\"max_tokens\":500,\"response_format\":{\"type\":\"json_object\"}}")
+    out.to_str() ?? "{}"
+}
+
+priv fn resp_content(rv: std.json.Value) -> Option<str> {
+    let choices = try { rv.get("choices")? } catch { _ => return .None }
+    if !choices.is_array() || choices.len() == 0 { return .None }
+    let first = try { choices.at(0)? } catch { _ => return .None }
+    let msg = try { first.get("message")? } catch { _ => return .None }
+    let c = try { msg.get("content")? } catch { _ => return .None }
+    c.as_str()
+}
+
+priv fn get_u64(v: std.json.Value, key: str) -> u64 {
+    let x = try { v.get(key)? } catch { _ => return 0 }
+    match x.as_u64() {
+        .Some(n) => n,
+        .None => match x.as_f64() {
+            .Some(f) => f.to_u64(),
+            .None => 0,
+        },
+    }
+}
+
+priv fn build_fields(result: TagResult, model: str, iso: str, ocr: str, colors: Vec<str>) -> str {
+    let out = std.bytes.Bytes.new()
+    let out = move out
+    out.push_str("{\"title\":")
+    out.push_str(json_str(result.title))
+    out.push_str(",\"imageContext\":")
+    out.push_str(json_str(result.imageContext))
+    out.push_str(",\"imageSummary\":")
+    out.push_str(json_str(result.imageSummary))
+    out.push_str(",\"patterns\":")
+    out.push_str(patterns_to_json(result.patterns))
+    out.push_str(",\"taggedBy\":")
+    out.push_str(json_str(TAGGER_ID))
+    out.push_str(",\"taggedAt\":")
+    out.push_str(json_str(iso))
+    out.push_str(",\"tagModel\":")
+    out.push_str(json_str(model))
+    out.push_str(",\"tagOcrEngine\":\"tesseract\",\"tagOcrChars\":${ocr.len()},\"tagDominantColors\":")
+    out.push_str(strs_to_json(colors))
+    out.push_str(",\"ocrText\":")
+    out.push_str(json_str(clamp_chars(ocr.trim(), 2000)))
+    out.push_byte('}')
+    out.to_str() ?? "{}"
+}
+
+pub fn tag_catalog(dir: str, api_key: str, opts: TagOptions) -> TagReport needs { std.sys.Fs, std.sys.Process } {
+    let rep = TagReport {}
+    let items = load_items(dir)
+    let pid = std.sys.Process.pid()
+    let model = if opts.model.is_empty() { "deepseek-chat".clone() } else { opts.model.clone() }
+    let attempted: u64 = 0
+    for idx in 0..items.len() {
+        let m = items[idx]
+        if !opts.force && m.taggedBy.is_some() {
+            rep.skipped += 1
+            continue
+        }
+        if opts.limit > 0 && attempted >= opts.limit { break }
+        attempted += 1
+
+        let media = media_path_of(dir, m)
+        let ocr = ocr_text(media)
+        let colors = dominant_colors(media, 6)
+        let prompt = build_prompt(m, ocr, colors)
+
+        if opts.dry_run {
+            rep.skipped += 1
+            continue
+        }
+
+        let cfg = "/tmp/snapgrid-tag-${pid}-${idx}-cfg"
+        let body = "/tmp/snapgrid-tag-${pid}-${idx}-body"
+        let resp = "/tmp/snapgrid-tag-${pid}-${idx}-resp"
+        let ready = write_temp(cfg, curl_config(api_key)) && write_temp(body, request_body(model, prompt))
+        if !ready {
+            rm_quiet(cfg)
+            rm_quiet(body)
+            rm_quiet(resp)
+            rep.failed += 1
+            continue
+        }
+        chmod_600(cfg)
+
+        let result: Option<TagResult> = .None
+        let tin: u64 = 0
+        let tout: u64 = 0
+        let delay: u64 = 1
+        for attempt in 0..3 {
+            if result.is_some() { break }
+            let cmd = std.sys.command("curl")
+            cmd.args = [
+                "-sS", "-m", "60",
+                "-o", resp.clone(),
+                "-w", "%{http_code}",
+                "-K", cfg.clone(),
+                "-d", "@${body}",
+                API_URL.clone(),
+            ]
+            let ran = try { std.sys.Process.run_status(cmd)? } catch { _ => {
+                if attempt < 2 {
+                    sleep_secs(delay)
+                    delay = delay * 2
+                }
+                continue
+            } }
+            let code = ran.stdout.trim()
+            let ok2xx = code.len() == 3 && code.byte(0) == '2'
+            if ok2xx {
+                let rtxt = std.sys.Fs.read_text(resp) ?? ""
+                let rv = std.json.Value.parse(rtxt) ?? { std.json.Value.from_u64(0) }
+                let content = resp_content(rv)
+                if content is .Some(c) {
+                    let parsed = parse_model_content(c)
+                    if parsed is .Some(pr) {
+                        result = .Some(pr)
+                        let usage = get_val(rv, "usage")
+                        tin = get_u64(usage, "prompt_tokens")
+                        tout = get_u64(usage, "completion_tokens")
+                    }
+                }
+            }
+            if result.is_none() && attempt < 2 {
+                sleep_secs(delay)
+                delay = delay * 2
+            }
+        }
+
+        rm_quiet(cfg)
+        rm_quiet(body)
+        rm_quiet(resp)
+
+        if result is .Some(tr) {
+            rep.tokens_in += tin
+            rep.tokens_out += tout
+            let iso = now_iso()
+            let fields = build_fields(tr, model, iso, ocr, colors)
+            if meta_patch(dir, m.id, fields) {
+                rep.tagged += 1
+            } else {
+                rep.failed += 1
+            }
+        } else {
+            rep.failed += 1
+        }
+    }
+    rep
+}

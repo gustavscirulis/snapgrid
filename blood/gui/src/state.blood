@@ -1,0 +1,248 @@
+namespace snapgrid.gui
+
+/// Messages for the SnapGrid browser. Copy-only: text edits arrive through
+/// `State.set_query` (the view's field closure calls it with the emitted text
+/// and sends `.SearchChanged`).
+@derive(Copy, Eq)
+pub enum Msg {
+    SearchChanged
+    SearchSubmitted
+    ToggleOrMode
+    SelectNext
+    SelectPrev
+    MoveSelection(u64)
+    OpenDetail
+    CloseDetail
+    ToggleTag(u64)
+    ClearTag
+}
+
+/// Pure view state for the native browser.
+/// `filtered` holds indices into `items`; `selected` is a position into
+/// `filtered` (0 when empty).
+pub struct State {
+    storage: str = ""
+    items: Vec<snapgrid.Meta> = []
+    filtered: Vec<u64> = []
+    query: str = ""
+    or_mode: bool = false
+    selected: u64 = 0
+    detail_open: bool = false
+    tags: Vec<snapgrid.TagCount> = []
+    active_tag: Option<str> = .None
+    loading: bool = false
+}
+
+/// Recompute `filtered` from the current query, or_mode and active_tag, and
+/// clamp `selected` into range.
+pub fn State.refresh_filter(mut s: State) {
+    let opts = snapgrid.SearchOptions {
+        or_mode: s.or_mode
+        limit: 100u64
+        tag: s.active_tag.clone()
+    }
+    let hits = snapgrid.search(s.items, s.query, opts)
+    let out: Vec<u64> = []
+    for h in hits {
+        out.push(h.index)
+    }
+    s.filtered = move out
+    s.clamp_selection()
+}
+
+/// Keep `selected` inside `filtered`, or 0 when nothing matches.
+pub fn State.clamp_selection(mut s: State) {
+    if s.filtered.len() == 0u64 {
+        s.selected = 0u64
+    } else if s.selected >= s.filtered.len() {
+        s.selected = s.filtered.len() - 1u64
+    }
+}
+
+/// Set the search text, re-filter and jump to the first result.
+pub fn State.set_query(mut s: State, query: str) {
+    s.query = query.clone()
+    s.selected = 0u64
+    s.refresh_filter()
+}
+
+/// Set query and match mode together, re-filter and jump to the first result.
+pub fn State.apply_search(mut s: State, query: str, or_mode: bool) {
+    s.query = query.clone()
+    s.or_mode = or_mode
+    s.selected = 0u64
+    s.refresh_filter()
+}
+
+pub fn State.toggle_or_mode(mut s: State) {
+    s.or_mode = !s.or_mode
+    s.selected = 0u64
+    s.refresh_filter()
+}
+
+/// Move selection by `delta` (may be negative), clamped to bounds.
+pub fn State.move_selection(mut s: State, delta: i64) {
+    if s.filtered.len() == 0u64 {
+        s.selected = 0u64
+        return
+    }
+    let max_i: i64 = (s.filtered.len() - 1u64).to_i64()
+    let cur: i64 = s.selected.to_i64()
+    let next: i64 = cur + delta
+    if next < 0i64 {
+        next = 0i64
+    }
+    if next > max_i {
+        next = max_i
+    }
+    s.selected = next.to_u64()
+}
+
+pub fn State.select_next(mut s: State) {
+    s.move_selection(1i64)
+}
+
+pub fn State.select_prev(mut s: State) {
+    s.move_selection(-1i64)
+}
+
+/// Jump to an absolute position in `filtered`, clamped.
+pub fn State.select_index(mut s: State, index: u64) {
+    let n = s.filtered.len()
+    if n == 0u64 {
+        s.selected = 0u64
+        return
+    }
+    s.selected = if index >= n { n - 1u64 } else { index }
+}
+
+/// Cycle the active tag filter through None -> tags[0] -> ... -> tags[n-1] -> None.
+pub fn State.next_tag(mut s: State, delta: i64) {
+    let n: i64 = s.tags.len().to_i64() + 1i64
+    let cur: i64 = match s.active_tag {
+        .None => 0i64
+        .Some(name) => {
+            let found: i64 = -1i64
+            for i in 0..s.tags.len() {
+                if s.tags[i].name == name {
+                    found = (i + 1u64).to_i64()
+                }
+            }
+            if found >= 0i64 { found } else { 0i64 }
+        }
+    }
+    let next: i64 = (cur + delta) % n
+    if next < 0i64 {
+        next += n
+    }
+    if next == 0i64 {
+        s.active_tag = .None
+    } else {
+        let idx = (next - 1i64).to_u64()
+        s.active_tag = .Some(s.tags[idx].name.clone())
+    }
+    s.selected = 0u64
+    s.refresh_filter()
+}
+
+/// Toggle the tag at `index` in `tags` as the active filter.
+pub fn State.toggle_tag(mut s: State, index: u64) {
+    if index >= s.tags.len() {
+        return
+    }
+    let name = s.tags[index].name.clone()
+    let same = match s.active_tag {
+        .Some(cur) => cur == name
+        .None => false
+    }
+    if same {
+        s.active_tag = .None
+    } else {
+        s.active_tag = .Some(name)
+    }
+    s.selected = 0u64
+    s.refresh_filter()
+}
+
+/// Toggle a tag by name (case-insensitive match against `tags`).
+pub fn State.toggle_tag_name(mut s: State, name: str) {
+    let lower = snapgrid.lower_ascii(name)
+    for i in 0..s.tags.len() {
+        if snapgrid.lower_ascii(s.tags[i].name) == lower {
+            s.toggle_tag(i)
+            return
+        }
+    }
+}
+
+pub fn State.clear_tag(mut s: State) {
+    s.active_tag = .None
+    s.selected = 0u64
+    s.refresh_filter()
+}
+
+/// Open the detail pane when there is a selected result.
+pub fn State.open_detail(mut s: State) {
+    if s.filtered.len() > 0u64 {
+        s.detail_open = true
+    }
+}
+
+pub fn State.close_detail(mut s: State) {
+    s.detail_open = false
+}
+
+/// Id of the selected item, if any.
+pub fn State.selected_id(s: State) -> Option<str> {
+    if s.filtered.len() == 0u64 || s.selected >= s.filtered.len() {
+        return .None
+    }
+    let i = s.filtered[s.selected]
+    if i >= s.items.len() {
+        return .None
+    }
+    .Some(s.items[i].id.clone())
+}
+
+/// Meta of the selected item, if any.
+pub fn State.selected_item(s: State) -> Option<snapgrid.Meta> {
+    if s.filtered.len() == 0u64 || s.selected >= s.filtered.len() {
+        return .None
+    }
+    let i = s.filtered[s.selected]
+    if i >= s.items.len() {
+        return .None
+    }
+    .Some(s.items[i].clone())
+}
+
+/// Apply a copy-only message to the state. Text changes are applied through
+/// `set_query` before `.SearchChanged` is sent.
+pub fn State.apply_msg(mut s: State, move msg: Msg) {
+    match msg {
+        .SearchChanged => { s.selected = 0u64; s.refresh_filter() }
+        .SearchSubmitted => { s.selected = 0u64; s.refresh_filter() }
+        .ToggleOrMode => s.toggle_or_mode()
+        .SelectNext => s.select_next()
+        .SelectPrev => s.select_prev()
+        .MoveSelection(n) => s.move_selection(n.to_i64())
+        .OpenDetail => s.open_detail()
+        .CloseDetail => s.close_detail()
+        .ToggleTag(i) => s.toggle_tag(i)
+        .ClearTag => s.clear_tag()
+    }
+}
+
+/// Load the catalog and tag counts from storage. The only impure entry point.
+pub fn initial_state(storage: str) -> State needs { std.sys.Fs } {
+    let cat = snapgrid.catalog_load(storage)
+    let tags = snapgrid.tag_counts(cat.items.clone())
+    let s = State {
+        storage: storage.clone()
+        items: cat.items
+        tags: tags
+        loading: false
+    }
+    s.refresh_filter()
+    move s
+}

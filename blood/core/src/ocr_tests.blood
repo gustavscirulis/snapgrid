@@ -1,0 +1,50 @@
+namespace snapgrid
+
+priv fn run_magick(move args: Vec<str>) -> bool needs { std.sys.Process } {
+    let cmd = std.sys.command("magick")
+    cmd.args = move args
+    let o = try { std.sys.Process.run_status(cmd)? } catch {
+        std.sys.IoError { .. } => return false
+    }
+    o.status is std.sys.Exit.Code { code: 0u8 }
+}
+
+priv fn remove_quiet(path: str) needs { std.sys.Fs } {
+    let _ = try { std.sys.Fs.remove(path)? } catch { std.sys.IoError { .. } => () }
+}
+
+test "image_dimensions reads generated 20x10 red image" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let path = "/tmp/snapgrid_ocr_test_dim_${std.perf.now_ns()}.png"
+        remove_quiet(path)
+        assert run_magick(["-size", "20x10", "xc:red", path.clone()])
+        let d = image_dimensions(path)
+        match d {
+            .Some((w, h)) => assert w == 20u64 && h == 10u64
+            .None => assert false
+        }
+        remove_quiet(path)
+    }
+}
+
+test "dominant_colors returns lowercase red for generated image" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let path = "/tmp/snapgrid_ocr_test_color_${std.perf.now_ns()}.png"
+        remove_quiet(path)
+        assert run_magick(["-size", "20x10", "xc:red", path.clone()])
+        let colors = dominant_colors(path, 4)
+        assert colors.len() >= 1
+        assert colors[0] == "ff0000"
+        remove_quiet(path)
+    }
+}
+
+test "missing files return safe empty results" {
+    provide { std.sys.SystemFs, std.sys.SystemProcess } {
+        let path = "/tmp/snapgrid_ocr_test_does_not_exist.png"
+        remove_quiet(path)
+        assert image_dimensions(path) is .None
+        assert dominant_colors(path, 4).len() == 0
+        assert ocr_text(path).len() == 0
+    }
+}
